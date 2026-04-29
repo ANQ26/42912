@@ -1,0 +1,75 @@
+server:
+  name: "kg-recsys"
+  port: 8080
+  mode: "debug"
+  version: "0.1.0"
+
+database:
+  type: "sqlite"
+  sqlite:
+    path: "./data/recsys.db"
+  postgres:
+    host: "localhost"
+    port: 5432
+    user: "postgres"
+    password: ""
+    dbname: "recsys"
+    sslmode: "disable"
+
+redis:
+  host: "localhost"
+  port: 6379
+  password: ""
+  db: 0
+  pool_size: 10
+
+rabbitmq:
+  host: "localhost"
+  port: 5672
+  user: "guest"
+  password: "guest"
+  vhost: "/"
+
+neo4j:
+  uri: "bolt://localhost:7687"
+  user: "neo4j"
+  password: "password"
+  database: "neo4j"
+
+ml_service:
+  host: "localhost"
+  port: 5000
+  timeout: 30
+
+logging:
+  level: "debug"
+  format: "console"
+  output: "./logs/"
+  max_size: 100
+  max_backups: 5
+  max_age: 30
+
+user_profile:
+  update_interval: 300
+  behavior_retention_days: 180
+  max_interests: 50
+  interest_decay_rate: 0.05
+  long_term_weight: 0.7
+  short_term_weight: 0.3
+
+recommendation:
+  top_k: 20
+  diversity_weight: 0.3
+  freshness_weight: 0.2
+  personalization_weight: 0.5
+  cache_ttl: 300
+
+knowledge_graph:
+  embedding_dim: 128
+  max_hop: 3
+  reasoning_threshold: 0.6
+
+offline_engine:
+  model_path: "./models/offline/"
+  max_model_size_mb: 100
+  quantization: true
