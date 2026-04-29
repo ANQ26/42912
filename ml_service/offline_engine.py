@@ -1,19 +1,23 @@
 """
 轻量化离线推理引擎
 支持模型量化、终端离线运行
+增强版本：添加状态监控、错误重试和资源管理
 """
 
+import gc
+import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 import json
 import numpy as np
 import os
 
 from ml_service.config import settings
-from ml_service.logger import logger
+from ml_service.logger import logger, Timer
 
 
 class ModelFormat(Enum):
@@ -21,6 +25,53 @@ class ModelFormat(Enum):
     TORCHSCRIPT = "torchscript"
     TFLITE = "tflite"
     CUSTOM = "custom"
+
+
+class EngineHealthStatus(Enum):
+    """
+    引擎健康状态枚举
+    """
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+    UNHEALTHY = "unhealthy"
+    UNLOADED = "unloaded"
+
+
+@dataclass
+class EngineMetrics:
+    """
+    引擎运行时指标
+    """
+    total_inferences: int = 0
+    successful_inferences: int = 0
+    failed_inferences: int = 0
+    consecutive_errors: int = 0
+    last_inference_time: Optional[datetime] = None
+    last_error: Optional[str] = None
+    last_error_time: Optional[datetime] = None
+    avg_inference_time_ms: float = 0.0
+    memory_usage_mb: float = 0.0
+    model_load_time_ms: float = 0.0
+
+
+@dataclass
+class RetryConfig:
+    """
+    重试配置
+    """
+    max_attempts: int = 3
+    initial_delay_ms: float = 100.0
+    max_delay_ms: float = 5000.0
+    multiplier: float = 2.0
+    exponential: bool = True
+    jitter: bool = True
+    retry_on: Tuple[Type[Exception], ...] = (
+        ConnectionError,
+        TimeoutError,
+        OSError,
+        IOError,
+        ValueError
+    )
 
 
 @dataclass
@@ -171,6 +222,11 @@ class SimpleQuantizer(BaseQuantizer):
 
 
 class OfflineRecommendationEngine:
+    """
+    增强版离线推荐引擎
+    包含状态监控、错误重试和资源管理
+    """
+    
     def __init__(self, model_path: Optional[str] = None):
         self.model_path = model_path or settings.OFFLINE_MODEL_PATH
         self.quantizer = SimpleQuantizer(bits=8)
@@ -183,13 +239,319 @@ class OfflineRecommendationEngine:
         self.popular_items: List[str] = []
         self.is_loaded = False
         
+        self.metrics: EngineMetrics = EngineMetrics()
+        self._health_status: EngineHealthStatus = EngineHealthStatus.UNLOADED
+        
+        self._retry_config: RetryConfig = RetryConfig(
+            max_attempts=getattr(settings, 'OFFLINE_ENGINE_RECOVERY_ATTEMPTS', 3),
+            initial_delay_ms=100.0,
+            max_delay_ms=5000.0,
+            multiplier=2.0
+        )
+        
+        self._max_consecutive_errors: int = getattr(
+            settings, 'OFFLINE_ENGINE_MAX_CONSECUTIVE_ERRORS', 5
+        )
+        self._memory_limit_mb: float = getattr(
+            settings, 'OFFLINE_ENGINE_MEMORY_LIMIT_MB', 512.0
+        )
+        self._auto_restart: bool = getattr(
+            settings, 'OFFLINE_ENGINE_AUTO_RESTART', True
+        )
+        
+        self._health_check_interval: int = getattr(
+            settings, 'OFFLINE_ENGINE_HEALTH_CHECK_INTERVAL', 60
+        )
+        self._last_health_check: Optional[datetime] = None
+        
+        self._lock: threading.Lock = threading.Lock()
+        
         logger.info(f"Offline Recommendation Engine initialized, model path: {self.model_path}")
     
-    def export_model(self,
-                      user_embeddings: Dict[str, np.ndarray],
-                      item_embeddings: Dict[str, np.ndarray],
-                      user_interests: Dict[str, List[Dict[str, Any]]],
-                      item_metadata: Dict[str, Dict[str, Any]]) -> LightweightModel:
+    def get_health_status(self) -> EngineHealthStatus:
+        """
+        获取引擎健康状态
+        
+        Returns:
+            引擎健康状态枚举
+        """
+        with self._lock:
+            return self._health_status
+    
+    def get_metrics(self) -> Dict[str, Any]:
+        """
+        获取引擎运行时指标
+        
+        Returns:
+            指标字典
+        """
+        with self._lock:
+            return {
+                "total_inferences": self.metrics.total_inferences,
+                "successful_inferences": self.metrics.successful_inferences,
+                "failed_inferences": self.metrics.failed_inferences,
+                "consecutive_errors": self.metrics.consecutive_errors,
+                "last_inference_time": self.metrics.last_inference_time.isoformat() if self.metrics.last_inference_time else None,
+                "last_error": self.metrics.last_error,
+                "last_error_time": self.metrics.last_error_time.isoformat() if self.metrics.last_error_time else None,
+                "avg_inference_time_ms": self.metrics.avg_inference_time_ms,
+                "memory_usage_mb": self.metrics.memory_usage_mb,
+                "model_load_time_ms": self.metrics.model_load_time_ms,
+                "health_status": self._health_status.value,
+                "is_loaded": self.is_loaded,
+                "user_count": len(self.user_embeddings),
+                "item_count": len(self.item_embeddings)
+            }
+    
+    def _calculate_retry_delay(self, attempt: int) -> float:
+        """
+        计算重试延迟（指数退避）
+        
+        Args:
+            attempt: 当前尝试次数（从0开始）
+            
+        Returns:
+            延迟毫秒数
+        """
+        if self._retry_config.exponential:
+            delay = self._retry_config.initial_delay_ms * (
+                self._retry_config.multiplier ** attempt
+            )
+        else:
+            delay = self._retry_config.initial_delay_ms * (attempt + 1)
+        
+        delay = min(delay, self._retry_config.max_delay_ms)
+        
+        if self._retry_config.jitter:
+            import random
+            jitter_amount = random.uniform(0, delay * 0.1)
+            delay += jitter_amount
+        
+        return delay
+    
+    def _execute_with_retry(
+        self,
+        func: Callable[..., Any],
+        *args,
+        **kwargs
+    ) -> Any:
+        """
+        带重试机制执行函数
+        
+        Args:
+            func: 要执行的函数
+            *args: 位置参数
+            **kwargs: 关键字参数
+            
+        Returns:
+            函数执行结果
+            
+        Raises:
+            最后一次尝试的异常
+        """
+        last_exception: Optional[Exception] = None
+        
+        for attempt in range(self._retry_config.max_attempts):
+            try:
+                return func(*args, **kwargs)
+                
+            except self._retry_config.retry_on as e:
+                last_exception = e
+                
+                if attempt < self._retry_config.max_attempts - 1:
+                    delay_ms = self._calculate_retry_delay(attempt)
+                    delay_sec = delay_ms / 1000.0
+                    
+                    logger.warning(
+                        f"Attempt {attempt + 1}/{self._retry_config.max_attempts} "
+                        f"failed for {func.__name__}, retrying in {delay_ms:.2f}ms. "
+                        f"Error: {str(e)}"
+                    )
+                    
+                    time.sleep(delay_sec)
+                else:
+                    logger.error(
+                        f"All {self._retry_config.max_attempts} attempts "
+                        f"failed for {func.__name__}. Last error: {str(e)}"
+                    )
+        
+        if last_exception:
+            raise last_exception
+        
+        raise Exception("Retry failed without exception")
+    
+    def _record_success(self, inference_time_ms: float = 0.0) -> None:
+        """
+        记录成功的推理
+        
+        Args:
+            inference_time_ms: 推理耗时（毫秒）
+        """
+        with self._lock:
+            self.metrics.total_inferences += 1
+            self.metrics.successful_inferences += 1
+            self.metrics.consecutive_errors = 0
+            self.metrics.last_inference_time = datetime.now()
+            
+            if self.metrics.total_inferences == 1:
+                self.metrics.avg_inference_time_ms = inference_time_ms
+            else:
+                alpha = 0.1
+                self.metrics.avg_inference_time_ms = (
+                    alpha * inference_time_ms +
+                    (1 - alpha) * self.metrics.avg_inference_time_ms
+                )
+            
+            if self._health_status in [EngineHealthStatus.DEGRADED, EngineHealthStatus.UNHEALTHY]:
+                self._health_status = EngineHealthStatus.HEALTHY
+                logger.info("Engine health status restored to HEALTHY")
+    
+    def _record_failure(self, error_message: str) -> None:
+        """
+        记录失败的推理
+        
+        Args:
+            error_message: 错误信息
+        """
+        with self._lock:
+            self.metrics.total_inferences += 1
+            self.metrics.failed_inferences += 1
+            self.metrics.consecutive_errors += 1
+            self.metrics.last_error = error_message
+            self.metrics.last_error_time = datetime.now()
+            
+            if self.metrics.consecutive_errors >= self._max_consecutive_errors:
+                self._health_status = EngineHealthStatus.UNHEALTHY
+                logger.error(
+                    f"Engine health status changed to UNHEALTHY. "
+                    f"Consecutive errors: {self.metrics.consecutive_errors}"
+                )
+                
+                if self._auto_restart and self.is_loaded:
+                    logger.info("Attempting auto-recovery due to unhealthy status")
+                    self._try_auto_recover()
+            else:
+                self._health_status = EngineHealthStatus.DEGRADED
+    
+    def _try_auto_recover(self) -> bool:
+        """
+        尝试自动恢复引擎
+        
+        Returns:
+            是否恢复成功
+        """
+        try:
+            logger.info("Starting auto-recovery process...")
+            
+            self._cleanup_resources()
+            
+            gc.collect()
+            
+            success = self.load_model()
+            
+            if success:
+                self._health_status = EngineHealthStatus.HEALTHY
+                self.metrics.consecutive_errors = 0
+                logger.info("Auto-recovery successful")
+                return True
+            else:
+                logger.error("Auto-recovery failed")
+                return False
+                
+        except Exception as e:
+            logger.error(f"Auto-recovery failed with exception: {str(e)}")
+            return False
+    
+    def _estimate_memory_usage(self) -> float:
+        """
+        估算当前内存使用量（MB）
+        
+        Returns:
+            内存使用量（MB）
+        """
+        total_bytes = 0
+        
+        for emb in self.user_embeddings.values():
+            if isinstance(emb, np.ndarray):
+                total_bytes += emb.nbytes
+        
+        for emb in self.item_embeddings.values():
+            if isinstance(emb, np.ndarray):
+                total_bytes += emb.nbytes
+        
+        return total_bytes / (1024 * 1024)
+    
+    def _cleanup_resources(self) -> None:
+        """
+        清理资源
+        """
+        logger.info("Cleaning up engine resources...")
+        
+        self.user_embeddings.clear()
+        self.item_embeddings.clear()
+        self.user_interests.clear()
+        self.item_metadata.clear()
+        self.popular_items.clear()
+        self.is_loaded = False
+        
+        gc.collect()
+        
+        logger.info("Resources cleaned up")
+    
+    def check_memory_usage(self) -> Tuple[bool, float]:
+        """
+        检查内存使用情况
+        
+        Returns:
+            (是否超出限制, 当前内存使用量MB)
+        """
+        current_usage = self._estimate_memory_usage()
+        self.metrics.memory_usage_mb = current_usage
+        
+        is_over_limit = current_usage > self._memory_limit_mb
+        
+        if is_over_limit:
+            logger.warning(
+                f"Memory usage exceeds limit: {current_usage:.2f}MB / {self._memory_limit_mb}MB"
+            )
+        
+        return is_over_limit, current_usage
+    
+    def perform_health_check(self) -> Dict[str, Any]:
+        """
+        执行健康检查
+        
+        Returns:
+            健康检查结果字典
+        """
+        self._last_health_check = datetime.now()
+        
+        memory_ok, memory_usage = self.check_memory_usage()
+        
+        health_result = {
+            "timestamp": datetime.now().isoformat(),
+            "health_status": self._health_status.value,
+            "is_loaded": self.is_loaded,
+            "memory_usage_mb": memory_usage,
+            "memory_limit_mb": self._memory_limit_mb,
+            "memory_ok": memory_ok,
+            "consecutive_errors": self.metrics.consecutive_errors,
+            "max_consecutive_errors": self._max_consecutive_errors,
+            "user_count": len(self.user_embeddings),
+            "item_count": len(self.item_embeddings)
+        }
+        
+        logger.debug(f"Health check performed: {health_result}")
+        
+        return health_result
+    
+    def export_model(
+        self,
+        user_embeddings: Dict[str, np.ndarray],
+        item_embeddings: Dict[str, np.ndarray],
+        user_interests: Dict[str, List[Dict[str, Any]]],
+        item_metadata: Dict[str, Dict[str, Any]]
+    ) -> LightweightModel:
         logger.info("Exporting model for offline use")
         
         export_data = {
@@ -229,104 +591,149 @@ class OfflineRecommendationEngine:
     def load_model(self) -> bool:
         logger.info("Loading offline model")
         
+        start_time = time.perf_counter()
+        
         model_file = os.path.join(self.model_path, "offline_rec_model.json")
         data_file = os.path.join(self.model_path, "offline_rec_model.data")
         
         if not os.path.exists(model_file) or not os.path.exists(data_file):
             logger.warning("Offline model files not found")
+            self._health_status = EngineHealthStatus.UNLOADED
             return False
         
         try:
-            with open(model_file, "r", encoding="utf-8") as f:
-                model_info = json.load(f)
+            def _do_load():
+                with open(model_file, "r", encoding="utf-8") as f:
+                    model_info = json.load(f)
+                
+                with open(data_file, "rb") as f:
+                    model_data = f.read()
+                
+                model = LightweightModel(
+                    name=model_info["name"],
+                    version=model_info["version"],
+                    format=ModelFormat(model_info["format"]),
+                    model_data=model_data,
+                    metadata=model_info.get("metadata", {}),
+                    created_at=datetime.fromisoformat(model_info["created_at"]),
+                    size_bytes=model_info["size_bytes"],
+                    is_quantized=model_info.get("is_quantized", False)
+                )
+                
+                loaded_data = self.quantizer.dequantize(model)
+                
+                self.user_embeddings = loaded_data.get("user_embeddings", {})
+                self.item_embeddings = loaded_data.get("item_embeddings", {})
+                self.user_interests = loaded_data.get("user_interests", {})
+                self.item_metadata = loaded_data.get("item_metadata", {})
+                
+                item_scores = {}
+                for item_id, meta in self.item_metadata.items():
+                    item_scores[item_id] = meta.get("popularity", 0.5)
+                
+                sorted_items = sorted(item_scores.keys(), key=lambda x: item_scores[x], reverse=True)
+                self.popular_items = sorted_items[:100]
+                
+                return True
             
-            with open(data_file, "rb") as f:
-                model_data = f.read()
+            success = self._execute_with_retry(_do_load)
             
-            model = LightweightModel(
-                name=model_info["name"],
-                version=model_info["version"],
-                format=ModelFormat(model_info["format"]),
-                model_data=model_data,
-                metadata=model_info.get("metadata", {}),
-                created_at=datetime.fromisoformat(model_info["created_at"]),
-                size_bytes=model_info["size_bytes"],
-                is_quantized=model_info.get("is_quantized", False)
-            )
-            
-            loaded_data = self.quantizer.dequantize(model)
-            
-            self.user_embeddings = loaded_data.get("user_embeddings", {})
-            self.item_embeddings = loaded_data.get("item_embeddings", {})
-            self.user_interests = loaded_data.get("user_interests", {})
-            self.item_metadata = loaded_data.get("item_metadata", {})
-            
-            item_scores = {}
-            for item_id, meta in self.item_metadata.items():
-                item_scores[item_id] = meta.get("popularity", 0.5)
-            
-            sorted_items = sorted(item_scores.keys(), key=lambda x: item_scores[x], reverse=True)
-            self.popular_items = sorted_items[:100]
-            
-            self.is_loaded = True
-            logger.info(f"Offline model loaded successfully, {len(self.user_embeddings)} users, {len(self.item_embeddings)} items")
-            return True
-            
+            if success:
+                load_time_ms = (time.perf_counter() - start_time) * 1000
+                self.metrics.model_load_time_ms = load_time_ms
+                self.is_loaded = True
+                self._health_status = EngineHealthStatus.HEALTHY
+                
+                memory_ok, memory_usage = self.check_memory_usage()
+                
+                logger.info(
+                    f"Offline model loaded successfully. "
+                    f"Users: {len(self.user_embeddings)}, "
+                    f"Items: {len(self.item_embeddings)}, "
+                    f"Load time: {load_time_ms:.2f}ms, "
+                    f"Memory: {memory_usage:.2f}MB"
+                )
+                
+                return True
+            else:
+                self._health_status = EngineHealthStatus.UNHEALTHY
+                return False
+                
         except Exception as e:
             logger.error(f"Failed to load offline model: {e}")
+            self._record_failure(str(e))
             return False
     
-    def recommend(self, 
-                  user_id: str, 
-                  top_k: int = 20,
-                  item_type: Optional[str] = None) -> List[Dict[str, Any]]:
-        if not self.is_loaded:
-            logger.warning("Offline model not loaded, returning popular items")
-            return self._get_popular_recommendations(top_k, item_type)
+    def recommend(
+        self,
+        user_id: str,
+        top_k: int = 20,
+        item_type: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        start_time = time.perf_counter()
         
-        logger.info(f"Generating offline recommendations for user {user_id}")
-        
-        if user_id not in self.user_embeddings:
-            if user_id in self.user_interests:
-                return self._recommend_from_interests(user_id, top_k, item_type)
+        try:
+            if not self.is_loaded:
+                logger.warning("Offline model not loaded, returning popular items")
+                result = self._get_popular_recommendations(top_k, item_type)
+                inference_time_ms = (time.perf_counter() - start_time) * 1000
+                self._record_success(inference_time_ms)
+                return result
+            
+            logger.info(f"Generating offline recommendations for user {user_id}")
+            
+            if user_id not in self.user_embeddings:
+                if user_id in self.user_interests:
+                    result = self._recommend_from_interests(user_id, top_k, item_type)
+                else:
+                    result = self._get_popular_recommendations(top_k, item_type)
             else:
+                user_emb = self.user_embeddings[user_id]
+                
+                scores = []
+                for item_id, item_emb in self.item_embeddings.items():
+                    if item_type:
+                        meta = self.item_metadata.get(item_id, {})
+                        if meta.get("item_type") != item_type:
+                            continue
+                    
+                    similarity = self._compute_similarity(user_emb, item_emb)
+                    interest_boost = self._get_interest_boost(user_id, item_id)
+                    final_score = similarity * (1 + interest_boost * 0.3)
+                    
+                    scores.append((item_id, final_score))
+                
+                scores.sort(key=lambda x: x[1], reverse=True)
+                
+                result = []
+                for rank, (item_id, score) in enumerate(scores[:top_k], 1):
+                    meta = self.item_metadata.get(item_id, {})
+                    result.append({
+                        "id": f"offline_{user_id}_{item_id}",
+                        "item_id": item_id,
+                        "item_type": meta.get("item_type", "general"),
+                        "title": meta.get("title", f"Item {item_id}"),
+                        "image_url": meta.get("image_url"),
+                        "score": score,
+                        "rank": rank,
+                        "reason": "Offline recommendation",
+                        "offline": True
+                    })
+            
+            inference_time_ms = (time.perf_counter() - start_time) * 1000
+            self._record_success(inference_time_ms)
+            
+            logger.info(f"Generated {len(result)} offline recommendations in {inference_time_ms:.2f}ms")
+            return result
+            
+        except Exception as e:
+            self._record_failure(str(e))
+            logger.error(f"Failed to generate recommendations: {str(e)}")
+            
+            try:
                 return self._get_popular_recommendations(top_k, item_type)
-        
-        user_emb = self.user_embeddings[user_id]
-        
-        scores = []
-        for item_id, item_emb in self.item_embeddings.items():
-            if item_type:
-                meta = self.item_metadata.get(item_id, {})
-                if meta.get("item_type") != item_type:
-                    continue
-            
-            similarity = self._compute_similarity(user_emb, item_emb)
-            
-            interest_boost = self._get_interest_boost(user_id, item_id)
-            final_score = similarity * (1 + interest_boost * 0.3)
-            
-            scores.append((item_id, final_score))
-        
-        scores.sort(key=lambda x: x[1], reverse=True)
-        
-        recommendations = []
-        for rank, (item_id, score) in enumerate(scores[:top_k], 1):
-            meta = self.item_metadata.get(item_id, {})
-            recommendations.append({
-                "id": f"offline_{user_id}_{item_id}",
-                "item_id": item_id,
-                "item_type": meta.get("item_type", "general"),
-                "title": meta.get("title", f"Item {item_id}"),
-                "image_url": meta.get("image_url"),
-                "score": score,
-                "rank": rank,
-                "reason": "Offline recommendation",
-                "offline": True
-            })
-        
-        logger.info(f"Generated {len(recommendations)} offline recommendations")
-        return recommendations
+            except Exception:
+                return []
     
     def _compute_similarity(self, a: np.ndarray, b: np.ndarray) -> float:
         norm_a = np.linalg.norm(a)
@@ -355,10 +762,12 @@ class OfflineRecommendationEngine:
         
         return max_boost
     
-    def _recommend_from_interests(self,
-                                   user_id: str,
-                                   top_k: int,
-                                   item_type: Optional[str] = None) -> List[Dict[str, Any]]:
+    def _recommend_from_interests(
+        self,
+        user_id: str,
+        top_k: int,
+        item_type: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         interests = self.user_interests.get(user_id, [])
         interests.sort(key=lambda x: x.get("score", 0), reverse=True)
         
@@ -400,9 +809,11 @@ class OfflineRecommendationEngine:
         
         return recommendations
     
-    def _get_popular_recommendations(self,
-                                      top_k: int,
-                                      item_type: Optional[str] = None) -> List[Dict[str, Any]]:
+    def _get_popular_recommendations(
+        self,
+        top_k: int,
+        item_type: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         recommendations = []
         count = 0
         
@@ -429,9 +840,11 @@ class OfflineRecommendationEngine:
         
         return recommendations
     
-    def update_user_profile(self,
-                            user_id: str,
-                            interactions: List[Dict[str, Any]]) -> bool:
+    def update_user_profile(
+        self,
+        user_id: str,
+        interactions: List[Dict[str, Any]]
+    ) -> bool:
         if not self.is_loaded:
             return False
         
@@ -471,9 +884,11 @@ class OfflineRecommendationEngine:
         
         return True
     
-    def _build_user_embedding_from_interactions(self,
-                                                 user_id: str,
-                                                 interactions: List[Dict[str, Any]]):
+    def _build_user_embedding_from_interactions(
+        self,
+        user_id: str,
+        interactions: List[Dict[str, Any]]
+    ):
         item_embeddings = []
         
         for interaction in interactions:

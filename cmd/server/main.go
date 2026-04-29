@@ -5,6 +5,7 @@ import (
 	"kg-recsys/database"
 	"kg-recsys/logger"
 	"kg-recsys/router"
+	"kg-recsys/security"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,6 +17,10 @@ func main() {
 	config.Init()
 
 	logger.Init()
+
+	security.InitAuth()
+	security.InitRateLimiter()
+	security.InitCircuitBreaker()
 
 	database.Init()
 
@@ -35,6 +40,8 @@ func main() {
 	<-quit
 
 	logger.Info("Shutting down server...")
+
+	security.StopRateLimiter()
 
 	logger.Sync()
 }

@@ -1,8 +1,201 @@
 server:
   name: "kg-recsys"
   port: 8080
-  mode: "debug"
+  mode: "release"
   version: "0.1.0"
+
+security:
+  enabled: true
+  api_keys:
+    - key: "dev-key-001"
+      name: "development"
+      permissions: ["read", "write", "admin"]
+      rate_limit: 1000
+      expires_at: "2027-12-31T23:59:59Z"
+    - key: "prod-key-001"
+      name: "production"
+      permissions: ["read", "write"]
+      rate_limit: 5000
+      expires_at: "2027-12-31T23:59:59Z"
+  token_secret: "your-secret-key-change-in-production-please-use-32-char-or-more"
+  token_ttl_hours: 24
+  require_api_key: true
+  require_token: false
+  bypass_paths:
+    - "/health"
+    - "/api/v1/version"
+    - "/docs"
+    - "/swagger/*any"
+
+cors:
+  enabled: true
+  allow_all_origins: false
+  trusted_origins:
+    - "https://yourdomain.com"
+    - "https://app.yourdomain.com"
+    - "https://admin.yourdomain.com"
+    - "http://localhost:3000"
+    - "http://localhost:8080"
+    - "http://localhost:5000"
+  allowed_methods:
+    - "GET"
+    - "POST"
+    - "PUT"
+    - "DELETE"
+    - "OPTIONS"
+  allowed_headers:
+    - "Origin"
+    - "Content-Type"
+    - "Accept"
+    - "Authorization"
+    - "X-API-Key"
+    - "X-Request-ID"
+    - "X-Requested-With"
+  exposed_headers:
+    - "X-Request-ID"
+    - "X-RateLimit-Limit"
+    - "X-RateLimit-Remaining"
+    - "X-RateLimit-Reset"
+  allow_credentials: true
+  max_age: 86400
+
+rate_limit:
+  enabled: true
+  default_limit: 100
+  default_window_seconds: 60
+  strategies:
+    - type: "ip"
+      limit: 100
+      window_seconds: 60
+      enabled: true
+    - type: "api_key"
+      limit: 1000
+      window_seconds: 60
+      enabled: true
+    - type: "user"
+      limit: 500
+      window_seconds: 60
+      enabled: true
+  bypass_ips:
+    - "127.0.0.1"
+    - "::1"
+  headers:
+    limit: "X-RateLimit-Limit"
+    remaining: "X-RateLimit-Remaining"
+    reset: "X-RateLimit-Reset"
+    retry_after: "Retry-After"
+
+circuit_breaker:
+  enabled: true
+  default_config:
+    timeout: 10000
+    max_concurrent_requests: 100
+    request_volume_threshold: 20
+    sleep_window: 5000
+    error_percentage_threshold: 50
+  services:
+    - name: "ml_service"
+      timeout: 30000
+      max_concurrent_requests: 50
+      request_volume_threshold: 10
+      sleep_window: 10000
+      error_percentage_threshold: 30
+    - name: "database"
+      timeout: 5000
+      max_concurrent_requests: 100
+      request_volume_threshold: 50
+      sleep_window: 3000
+      error_percentage_threshold: 20
+    - name: "redis"
+      timeout: 2000
+      max_concurrent_requests: 200
+      request_volume_threshold: 100
+      sleep_window: 1000
+      error_percentage_threshold: 10
+
+retry:
+  enabled: true
+  default_config:
+    max_attempts: 3
+    initial_delay_ms: 100
+    max_delay_ms: 1000
+    multiplier: 2.0
+    jitter: true
+  operations:
+    - name: "database_query"
+      max_attempts: 3
+      retry_on:
+        - "connection_error"
+        - "timeout"
+        - "deadlock"
+    - name: "http_request"
+      max_attempts: 2
+      retry_on:
+        - "5xx"
+        - "timeout"
+        - "connection_error"
+    - name: "redis_operation"
+      max_attempts: 3
+      retry_on:
+        - "connection_error"
+        - "timeout"
+
+privacy:
+  enabled: true
+  sensitive_fields:
+    - "ip"
+    - "ip_address"
+    - "location"
+    - "location_data"
+    - "phone"
+    - "phone_number"
+    - "mobile"
+    - "email"
+    - "email_address"
+    - "password"
+    - "pwd"
+    - "token"
+    - "api_key"
+    - "api-key"
+    - "apikey"
+    - "secret"
+    - "private_key"
+    - "public_key"
+    - "credit_card"
+    - "card_number"
+    - "cvv"
+    - "ssn"
+    - "social_security"
+    - "id_card"
+    - "id_number"
+    - "address"
+    - "full_address"
+    - "zip_code"
+    - "postal_code"
+  log_masking:
+    enabled: true
+    mask_char: "*"
+    preserve_prefix_length: 3
+    preserve_suffix_length: 2
+    max_mask_length: 20
+  data_retention:
+    enabled: true
+    behavior_logs_days: 90
+    user_data_days: 365
+    audit_logs_days: 365
+
+monitoring:
+  enabled: true
+  metrics:
+    enabled: true
+    endpoint: "/metrics"
+  health:
+    enabled: true
+    detailed: false
+  offline_engine:
+    check_interval_seconds: 60
+    alert_on_failure: true
+    max_consecutive_failures: 3
 
 database:
   type: "sqlite"
@@ -15,6 +208,10 @@ database:
     password: ""
     dbname: "recsys"
     sslmode: "disable"
+  connection_pool:
+    max_open_conns: 100
+    max_idle_conns: 10
+    conn_max_lifetime_seconds: 3600
 
 redis:
   host: "localhost"
@@ -22,6 +219,9 @@ redis:
   password: ""
   db: 0
   pool_size: 10
+  connection_timeout_seconds: 5
+  read_timeout_seconds: 3
+  write_timeout_seconds: 3
 
 rabbitmq:
   host: "localhost"
@@ -29,29 +229,33 @@ rabbitmq:
   user: "guest"
   password: "guest"
   vhost: "/"
+  connection_timeout_seconds: 10
 
 neo4j:
   uri: "bolt://localhost:7687"
   user: "neo4j"
   password: "password"
   database: "neo4j"
+  connection_timeout_seconds: 30
 
 ml_service:
   host: "localhost"
   port: 5000
   timeout: 30
+  circuit_breaker_enabled: true
 
 logging:
-  level: "debug"
-  format: "console"
+  level: "info"
+  format: "json"
   output: "./logs/"
   max_size: 100
   max_backups: 5
   max_age: 30
+  enable_sensitive_masking: true
 
 user_profile:
   update_interval: 300
-  behavior_retention_days: 180
+  behavior_retention_days: 90
   max_interests: 50
   interest_decay_rate: 0.05
   long_term_weight: 0.7
@@ -73,3 +277,12 @@ offline_engine:
   model_path: "./models/offline/"
   max_model_size_mb: 100
   quantization: true
+  auto_reload: true
+  health_check_interval_seconds: 60
+  max_load_attempts: 3
+  load_retry_delay_seconds: 5
+  resource_monitoring:
+    enabled: true
+    max_memory_percent: 80
+    max_cpu_percent: 90
+    check_interval_seconds: 30
