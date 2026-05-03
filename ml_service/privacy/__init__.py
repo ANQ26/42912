@@ -46,7 +46,13 @@ from .differential_privacy import (
     RandomizedResponseMechanism,
     HashTruncationMechanism,
     PrivacyProtector,
-    privacy_protector
+    privacy_protector,
+    UserAttributeType,
+    UserAttributeProtectionConfig,
+    UserAttributeProtector,
+    user_attribute_protector,
+    UtilityPreservingDP,
+    utility_preserving_dp
 )
 
 from .cold_start import (
@@ -57,7 +63,14 @@ from .cold_start import (
     GeneratedProfile,
     InterestTemplateRepository,
     ColdStartGenerator,
-    cold_start_generator
+    cold_start_generator,
+    MultiFeatureCrossTemplate,
+    MultiFeatureCrossTemplateRepository,
+    ColdStartIterationState,
+    InteractionEvent,
+    ColdStartIterationManager,
+    multi_feature_template_repo,
+    cold_start_iteration_manager
 )
 
 from .cross_scene_sync import (
@@ -69,7 +82,11 @@ from .cross_scene_sync import (
     UserSyncState,
     ScenarioMappingRepository,
     CrossSceneSyncEngine,
-    cross_scene_sync_engine
+    cross_scene_sync_engine,
+    SyncMessage,
+    IncrementalSyncState,
+    RealTimeSyncChannel,
+    real_time_sync_channel
 )
 
 from .intelligent_cache import (
@@ -117,6 +134,12 @@ __all__ = [
     "HashTruncationMechanism",
     "PrivacyProtector",
     "privacy_protector",
+    "UserAttributeType",
+    "UserAttributeProtectionConfig",
+    "UserAttributeProtector",
+    "user_attribute_protector",
+    "UtilityPreservingDP",
+    "utility_preserving_dp",
     
     "UserSegment",
     "ContentCategory",
@@ -126,6 +149,9 @@ __all__ = [
     "InterestTemplateRepository",
     "ColdStartGenerator",
     "cold_start_generator",
+    "ColdStartIterationManager",
+    "cold_start_iteration_manager",
+    "MultiFeatureCrossTemplate",
     
     "ScenarioType",
     "SyncStrategy",
@@ -136,6 +162,8 @@ __all__ = [
     "ScenarioMappingRepository",
     "CrossSceneSyncEngine",
     "cross_scene_sync_engine",
+    "RealTimeSyncChannel",
+    "real_time_sync_channel",
     
     "CacheUpdateStrategy",
     "CacheEvictionStrategy",

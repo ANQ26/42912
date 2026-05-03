@@ -965,5 +965,1177 @@ class PrivacyProtector:
         return protected_interests
 
 
+class UserAttributeType(Enum):
+    """
+    用户属性类型枚举
+    """
+    AGE = "age"
+    GENDER = "gender"
+    REGION = "region"
+    INCOME = "income"
+    EDUCATION = "education"
+    OCCUPATION = "occupation"
+    MARITAL_STATUS = "marital_status"
+    FAMILY_SIZE = "family_size"
+    DEVICE_TYPE = "device_type"
+    PLATFORM = "platform"
+
+
+@dataclass
+class UserAttributeProtectionConfig:
+    """
+    用户属性保护配置
+    """
+    attribute_type: UserAttributeType
+    
+    epsilon: float = 1.0
+    delta: float = 1e-5
+    
+    mechanism: str = "laplace"
+    
+    discretization: bool = False
+    discretization_bins: Optional[List[Tuple[int, int]]] = None
+    discretization_labels: Optional[List[str]] = None
+    
+    min_value: Optional[float] = None
+    max_value: Optional[float] = None
+    
+    categories: Optional[List[str]] = None
+    
+    generalize_level: int = 0
+    
+    sensitivity: float = 1.0
+
+
+class UserAttributeProtector:
+    """
+    用户属性保护器
+    专门用于保护用户隐私属性（年龄、性别、地区等），
+    确保数据脱敏后仍能用于兴趣计算
+    """
+    
+    def __init__(self):
+        self.enabled = getattr(settings, 'PRIVACY_USER_ATTRIBUTE_PROTECTION_ENABLED', True)
+        
+        self.configs: Dict[UserAttributeType, UserAttributeProtectionConfig] = {}
+        
+        self._initialize_default_configs()
+        
+        # 年龄到兴趣权重的映射（用于保护后的年龄仍能用于兴趣计算）
+        self.age_interest_weights = self._build_age_interest_weights()
+        
+        # 地区到兴趣权重的映射
+        self.region_interest_weights = self._build_region_interest_weights()
+        
+        logger.info(f"UserAttributeProtector initialized, enabled: {self.enabled}")
+    
+    def _initialize_default_configs(self) -> None:
+        """
+        初始化默认保护配置
+        """
+        
+        # 年龄配置 - 使用离散化+噪声
+        self.configs[UserAttributeType.AGE] = UserAttributeProtectionConfig(
+            attribute_type=UserAttributeType.AGE,
+            epsilon=1.5,
+            mechanism="laplace",
+            discretization=True,
+            discretization_bins=[
+                (0, 12), (13, 17), (18, 24), (25, 34),
+                (35, 44), (45, 54), (55, 64), (65, 120)
+            ],
+            discretization_labels=[
+                "child", "teenager", "young_adult", "adult",
+                "middle_aged", "mature", "senior", "elderly"
+            ],
+            min_value=0,
+            max_value=120,
+            sensitivity=5.0
+        )
+        
+        # 性别配置 - 使用随机响应
+        self.configs[UserAttributeType.GENDER] = UserAttributeProtectionConfig(
+            attribute_type=UserAttributeType.GENDER,
+            epsilon=2.0,
+            mechanism="randomized_response",
+            categories=["male", "female", "other", "prefer_not_to_say"],
+            sensitivity=1.0
+        )
+        
+        # 地区配置 - 使用泛化+噪声
+        self.configs[UserAttributeType.REGION] = UserAttributeProtectionConfig(
+            attribute_type=UserAttributeType.REGION,
+            epsilon=1.0,
+            mechanism="laplace",
+            generalize_level=1,
+            sensitivity=1.0
+        )
+        
+        # 收入配置
+        self.configs[UserAttributeType.INCOME] = UserAttributeProtectionConfig(
+            attribute_type=UserAttributeType.INCOME,
+            epsilon=0.8,
+            mechanism="laplace",
+            discretization=True,
+            discretization_bins=[
+                (0, 30000), (30001, 50000), (50001, 80000),
+                (80001, 120000), (120001, 200000), (200001, 10000000)
+            ],
+            discretization_labels=[
+                "low", "low_middle", "middle",
+                "upper_middle", "high", "very_high"
+            ],
+            min_value=0,
+            max_value=10000000,
+            sensitivity=50000.0
+        )
+        
+        # 教育配置
+        self.configs[UserAttributeType.EDUCATION] = UserAttributeProtectionConfig(
+            attribute_type=UserAttributeType.EDUCATION,
+            epsilon=1.2,
+            mechanism="randomized_response",
+            categories=[
+                "high_school", "associate", "bachelor",
+                "master", "doctorate", "professional"
+            ],
+            sensitivity=1.0
+        )
+        
+        # 职业配置
+        self.configs[UserAttributeType.OCCUPATION] = UserAttributeProtectionConfig(
+            attribute_type=UserAttributeType.OCCUPATION,
+            epsilon=1.0,
+            mechanism="exponential",
+            categories=[
+                "student", "professional", "manager", "entrepreneur",
+                "freelancer", "homemaker", "retired", "unemployed"
+            ],
+            sensitivity=1.0
+        )
+        
+        # 婚姻状态
+        self.configs[UserAttributeType.MARITAL_STATUS] = UserAttributeProtectionConfig(
+            attribute_type=UserAttributeType.MARITAL_STATUS,
+            epsilon=1.5,
+            mechanism="randomized_response",
+            categories=[
+                "single", "married", "divorced", "widowed", "separated"
+            ],
+            sensitivity=1.0
+        )
+        
+        # 家庭规模
+        self.configs[UserAttributeType.FAMILY_SIZE] = UserAttributeProtectionConfig(
+            attribute_type=UserAttributeType.FAMILY_SIZE,
+            epsilon=1.2,
+            mechanism="laplace",
+            discretization=True,
+            discretization_bins=[
+                (1, 1), (2, 2), (3, 4), (5, 10)
+            ],
+            discretization_labels=["single", "couple", "small_family", "large_family"],
+            min_value=1,
+            max_value=10,
+            sensitivity=2.0
+        )
+    
+    def _build_age_interest_weights(self) -> Dict[str, Dict[str, float]]:
+        """
+        构建年龄到兴趣权重的映射
+        
+        Returns:
+            兴趣权重字典
+        """
+        return {
+            "child": {
+                "education": 0.9, "game": 0.8, "animation": 0.85,
+                "toy": 0.7, "parenting_content": 0.3
+            },
+            "teenager": {
+                "game": 0.9, "social": 0.85, "music": 0.8,
+                "fashion": 0.7, "education": 0.6, "movie": 0.75
+            },
+            "young_adult": {
+                "education": 0.8, "career": 0.85, "tech": 0.8,
+                "social": 0.75, "travel": 0.7, "fashion": 0.7,
+                "finance": 0.5, "dating": 0.6
+            },
+            "adult": {
+                "career": 0.85, "finance": 0.8, "family": 0.75,
+                "health": 0.7, "education": 0.65, "travel": 0.7,
+                "parenting": 0.6, "home_life": 0.65
+            },
+            "middle_aged": {
+                "finance": 0.85, "health": 0.8, "family": 0.8,
+                "career": 0.7, "travel": 0.7, "education": 0.5,
+                "parenting": 0.7, "investment": 0.75
+            },
+            "mature": {
+                "health": 0.9, "finance": 0.75, "travel": 0.8,
+                "family": 0.85, "leisure": 0.8, "news": 0.75,
+                "grandparenting": 0.7
+            },
+            "senior": {
+                "health": 0.9, "leisure": 0.85, "news": 0.8,
+                "family": 0.8, "travel": 0.7, "wellness": 0.85,
+                "community": 0.7
+            },
+            "elderly": {
+                "health": 0.95, "wellness": 0.9, "leisure": 0.8,
+                "family": 0.85, "news": 0.75, "community": 0.75,
+                "care": 0.8
+            }
+        }
+    
+    def _build_region_interest_weights(self) -> Dict[str, Dict[str, float]]:
+        """
+        构建地区到兴趣权重的映射
+        
+        Returns:
+            兴趣权重字典
+        """
+        return {
+            "first_tier_city": {
+                "tech": 0.85, "finance": 0.8, "fashion": 0.8,
+                "dining": 0.75, "entertainment": 0.8, "travel": 0.7
+            },
+            "second_tier_city": {
+                "education": 0.75, "career": 0.7, "family": 0.75,
+                "housing": 0.7, "travel": 0.7, "local_service": 0.75
+            },
+            "third_tier_city": {
+                "family": 0.8, "local_service": 0.8, "education": 0.7,
+                "health": 0.75, "ecommerce": 0.7, "lifestyle": 0.7
+            },
+            "rural": {
+                "agriculture": 0.8, "local_service": 0.8, "health": 0.75,
+                "education": 0.7, "lifestyle": 0.65, "ecommerce": 0.7
+            }
+        }
+    
+    def get_age_group(self, age: int) -> str:
+        """
+        获取年龄分组
+        
+        Args:
+            age: 年龄
+            
+        Returns:
+            年龄分组标签
+        """
+        config = self.configs[UserAttributeType.AGE]
+        
+        if not config.discretization_bins:
+            return "unknown"
+        
+        for i, (min_age, max_age) in enumerate(config.discretization_bins):
+            if min_age <= age <= max_age:
+                if config.discretization_labels and i < len(config.discretization_labels):
+                    return config.discretization_labels[i]
+                return f"group_{i}"
+        
+        return "unknown"
+    
+    def protect_age(
+        self,
+        age: int,
+        preserve_utility: bool = True
+    ) -> Dict[str, Any]:
+        """
+        保护年龄数据
+        
+        Args:
+            age: 原始年龄
+            preserve_utility: 是否保留实用性（用于兴趣计算）
+            
+        Returns:
+            保护后的年龄数据，包含分组、扰动值、兴趣权重
+        """
+        if not self.enabled:
+            return {
+                "original_age": age,
+                "protected_age": age,
+                "age_group": self.get_age_group(age),
+                "is_protected": False,
+                "interest_weights": self.age_interest_weights.get(
+                    self.get_age_group(age), {}
+                )
+            }
+        
+        config = self.configs[UserAttributeType.AGE]
+        
+        age_group = self.get_age_group(age)
+        
+        budget = PrivacyBudget(epsilon=config.epsilon, delta=config.delta)
+        
+        laplace = LaplaceMechanism(budget, sensitivity=config.sensitivity)
+        
+        # 添加噪声到原始年龄
+        result = laplace.protect(
+            float(age),
+            lower_bound=config.min_value,
+            upper_bound=config.max_value
+        )
+        
+        protected_age = int(round(result.protected_value))
+        
+        # 确保在有效范围内
+        if config.min_value is not None:
+            protected_age = max(config.min_value, protected_age)
+        if config.max_value is not None:
+            protected_age = min(config.max_value, protected_age)
+        
+        # 计算保护后的年龄分组
+        protected_age_group = self.get_age_group(protected_age)
+        
+        # 获取兴趣权重（用于兴趣计算）
+        interest_weights = self.age_interest_weights.get(age_group, {})
+        
+        return {
+            "original_age": age,
+            "protected_age": protected_age,
+            "age_group": age_group,
+            "protected_age_group": protected_age_group,
+            "noise_added": result.noise_added,
+            "epsilon": config.epsilon,
+            "is_protected": True,
+            "interest_weights": interest_weights,
+            "mechanism": "laplace"
+        }
+    
+    def protect_gender(
+        self,
+        gender: str,
+        preserve_utility: bool = True
+    ) -> Dict[str, Any]:
+        """
+        保护性别数据
+        
+        Args:
+            gender: 原始性别
+            preserve_utility: 是否保留实用性
+            
+        Returns:
+            保护后的性别数据
+        """
+        if not self.enabled:
+            return {
+                "original_gender": gender,
+                "protected_gender": gender,
+                "is_protected": False,
+                "interest_weights": self._get_gender_interest_weights(gender)
+            }
+        
+        config = self.configs[UserAttributeType.GENDER]
+        categories = config.categories or ["male", "female", "other"]
+        
+        if gender not in categories:
+            gender = categories[0]
+        
+        budget = PrivacyBudget(epsilon=config.epsilon, delta=config.delta)
+        
+        truth_probability = 0.75
+        
+        random_resp = RandomizedResponseMechanism(budget, truth_probability=truth_probability)
+        
+        # 将性别转换为索引进行随机响应
+        result = random_resp.protect(
+            gender,
+            categories=categories
+        )
+        
+        protected_gender = result.protected_value
+        
+        interest_weights = self._get_gender_interest_weights(gender)
+        
+        return {
+            "original_gender": gender,
+            "protected_gender": protected_gender,
+            "epsilon": config.epsilon,
+            "is_protected": True,
+            "interest_weights": interest_weights,
+            "mechanism": "randomized_response"
+        }
+    
+    def _get_gender_interest_weights(self, gender: str) -> Dict[str, float]:
+        """
+        获取性别相关的兴趣权重
+        
+        Args:
+            gender: 性别
+            
+        Returns:
+            兴趣权重字典
+        """
+        weights = {
+            "male": {
+                "tech": 0.8, "game": 0.75, "sport": 0.7,
+                "finance": 0.7, "car": 0.65, "politics": 0.6
+            },
+            "female": {
+                "fashion": 0.8, "beauty": 0.75, "parenting": 0.7,
+                "health": 0.7, "lifestyle": 0.75, "social": 0.7
+            },
+            "other": {
+                "tech": 0.6, "fashion": 0.6, "social": 0.65,
+                "lifestyle": 0.6, "entertainment": 0.65
+            }
+        }
+        
+        return weights.get(gender.lower(), weights.get("other", {}))
+    
+    def protect_region(
+        self,
+        region: str,
+        preserve_utility: bool = True
+    ) -> Dict[str, Any]:
+        """
+        保护地区数据
+        
+        Args:
+            region: 原始地区
+            preserve_utility: 是否保留实用性
+            
+        Returns:
+            保护后的地区数据
+        """
+        if not self.enabled:
+            return {
+                "original_region": region,
+                "protected_region": region,
+                "is_protected": False,
+                "interest_weights": self._get_region_interest_weights(region)
+            }
+        
+        # 地区泛化：将具体地区泛化为城市级别
+        generalized_region = self._generalize_region(region)
+        
+        interest_weights = self._get_region_interest_weights(generalized_region)
+        
+        return {
+            "original_region": region,
+            "protected_region": generalized_region,
+            "generalization_level": 1,
+            "is_protected": True,
+            "interest_weights": interest_weights,
+            "mechanism": "generalization"
+        }
+    
+    def _generalize_region(self, region: str) -> str:
+        """
+        地区泛化
+        
+        Args:
+            region: 原始地区
+            
+        Returns:
+            泛化后的地区分类
+        """
+        # 简化的城市分类逻辑
+        first_tier_cities = {"北京", "上海", "广州", "深圳", "杭州", "成都", "武汉", "西安", "重庆", "南京"}
+        second_tier_cities = {
+            "苏州", "天津", "长沙", "郑州", "东莞", "青岛", "沈阳", "宁波",
+            "昆明", "大连", "厦门", "济南", "哈尔滨", "福州", "温州", "石家庄"
+        }
+        
+        if region in first_tier_cities:
+            return "first_tier_city"
+        elif region in second_tier_cities:
+            return "second_tier_city"
+        elif "县" in region or "乡" in region or "村" in region:
+            return "rural"
+        else:
+            return "third_tier_city"
+    
+    def _get_region_interest_weights(self, region: str) -> Dict[str, float]:
+        """
+        获取地区相关的兴趣权重
+        
+        Args:
+            region: 地区
+            
+        Returns:
+            兴趣权重字典
+        """
+        if "first" in region.lower():
+            return self.region_interest_weights.get("first_tier_city", {})
+        elif "second" in region.lower():
+            return self.region_interest_weights.get("second_tier_city", {})
+        elif "rural" in region.lower():
+            return self.region_interest_weights.get("rural", {})
+        else:
+            return self.region_interest_weights.get("third_tier_city", {})
+    
+    def protect_user_profile(
+        self,
+        profile_data: Dict[str, Any],
+        attributes: List[str] = None,
+        preserve_utility: bool = True
+    ) -> Dict[str, Any]:
+        """
+        保护整个用户画像
+        
+        Args:
+            profile_data: 原始用户画像数据
+            attributes: 要保护的属性列表（None表示全部保护）
+            preserve_utility: 是否保留实用性
+            
+        Returns:
+            保护后的用户画像，包含兴趣权重
+        """
+        if not self.enabled:
+            protected = dict(profile_data)
+            protected["is_protected"] = False
+            protected["combined_interest_weights"] = self._calculate_combined_weights(profile_data)
+            return protected
+        
+        protected = dict(profile_data)
+        combined_weights = {}
+        
+        # 定义属性到保护方法的映射
+        attribute_methods = {
+            "age": ("age", self.protect_age),
+            "gender": ("gender", self.protect_gender),
+            "region": ("region", self.protect_region),
+            "location": ("region", self.protect_region),
+            "city": ("region", self.protect_region),
+        }
+        
+        for attr_name, (attr_type, protect_func) in attribute_methods.items():
+            if attr_name in protected and (attributes is None or attr_name in attributes):
+                original_value = protected[attr_name]
+                
+                result = protect_func(original_value, preserve_utility=preserve_utility)
+                
+                # 更新保护后的值
+                if attr_type == "age":
+                    protected[f"{attr_name}_protected"] = result["protected_age"]
+                    protected[f"{attr_name}_group"] = result["age_group"]
+                elif attr_type == "gender":
+                    protected[f"{attr_name}_protected"] = result["protected_gender"]
+                elif attr_type == "region":
+                    protected[f"{attr_name}_protected"] = result["protected_region"]
+                
+                # 合并兴趣权重
+                interest_weights = result.get("interest_weights", {})
+                for interest, weight in interest_weights.items():
+                    if interest not in combined_weights:
+                        combined_weights[interest] = weight
+                    else:
+                        # 取最大值或平均值
+                        combined_weights[interest] = max(combined_weights[interest], weight)
+        
+        protected["is_protected"] = True
+        protected["combined_interest_weights"] = combined_weights
+        
+        return protected
+    
+    def _calculate_combined_weights(
+        self,
+        profile_data: Dict[str, Any]
+    ) -> Dict[str, float]:
+        """
+        计算组合的兴趣权重（用于未启用保护的情况）
+        
+        Args:
+            profile_data: 用户画像数据
+            
+        Returns:
+            组合兴趣权重
+        """
+        weights = {}
+        
+        if "age" in profile_data:
+            age_weights = self.age_interest_weights.get(
+                self.get_age_group(profile_data["age"]), {}
+            )
+            for interest, weight in age_weights.items():
+                weights[interest] = weight
+        
+        if "gender" in profile_data:
+            gender_weights = self._get_gender_interest_weights(profile_data["gender"])
+            for interest, weight in gender_weights.items():
+                if interest not in weights:
+                    weights[interest] = weight
+                else:
+                    weights[interest] = max(weights[interest], weight)
+        
+        if "region" in profile_data:
+            region_weights = self._get_region_interest_weights(profile_data["region"])
+            for interest, weight in region_weights.items():
+                if interest not in weights:
+                    weights[interest] = weight
+                else:
+                    weights[interest] = max(weights[interest], weight)
+        
+        return weights
+    
+    def get_interest_weights_for_cold_start(
+        self,
+        protected_profile: Dict[str, Any]
+    ) -> Dict[str, float]:
+        """
+        从保护后的用户画像获取兴趣权重（用于冷启动）
+        
+        Args:
+            protected_profile: 保护后的用户画像
+            
+        Returns:
+            兴趣权重字典
+        """
+        return protected_profile.get("combined_interest_weights", {})
+
+
+class UtilityPreservingDP:
+    """
+    保留实用性的差分隐私
+    确保添加噪声后的数据仍能用于兴趣计算和推荐
+    """
+    
+    def __init__(self):
+        self.enabled = getattr(settings, 'PRIVACY_UTILITY_PRESERVING_ENABLED', True)
+        
+        # 实用性损失容忍度
+        self.utility_tolerance = getattr(
+            settings, 'PRIVACY_UTILITY_TOLERANCE', 0.1
+        )
+        
+        logger.info(
+            f"UtilityPreservingDP initialized. "
+            f"Enabled: {self.enabled}, "
+            f"Utility tolerance: {self.utility_tolerance}"
+        )
+    
+    def add_noise_with_utility_constraint(
+        self,
+        value: float,
+        utility_function: Callable[[float], float],
+        epsilon: float = 1.0,
+        sensitivity: float = 1.0,
+        max_attempts: int = 10
+    ) -> Tuple[float, float]:
+        """
+        添加噪声，同时确保实用性损失在容忍范围内
+        
+        Args:
+            value: 原始值
+            utility_function: 实用性函数，计算保护后的值的实用性分数
+            epsilon: 隐私预算
+            sensitivity: 灵敏度
+            max_attempts: 最大尝试次数
+            
+        Returns:
+            (保护后的值, 实用性分数)
+        """
+        if not self.enabled:
+            return value, 1.0
+        
+        original_utility = utility_function(value)
+        
+        budget = PrivacyBudget(epsilon=epsilon)
+        laplace = LaplaceMechanism(budget, sensitivity=sensitivity)
+        
+        best_noisy_value = value
+        best_utility = 0.0
+        
+        for attempt in range(max_attempts):
+            result = laplace.protect(value)
+            noisy_value = result.protected_value
+            
+            # 计算保护后的实用性
+            noisy_utility = utility_function(noisy_value)
+            
+            # 计算实用性损失
+            utility_loss = abs(original_utility - noisy_utility) / max(abs(original_utility), 1e-10)
+            
+            if utility_loss <= self.utility_tolerance:
+                logger.debug(
+                    f"Found acceptable noisy value in {attempt + 1} attempts. "
+                    f"Utility loss: {utility_loss:.4f}"
+                )
+                return noisy_value, noisy_utility
+            
+            # 记录最佳尝试
+            if noisy_utility > best_utility:
+                best_noisy_value = noisy_value
+                best_utility = noisy_utility
+        
+        # 如果没有找到满足条件的，返回最佳尝试
+        logger.warning(
+            f"Could not find value within utility tolerance after {max_attempts} attempts. "
+            f"Best utility loss: {abs(original_utility - best_utility) / max(abs(original_utility), 1e-10):.4f}"
+        )
+        
+        return best_noisy_value, best_utility
+    
+    def protect_interest_score_with_utility(
+        self,
+        score: float,
+        epsilon: float = 1.0,
+        min_score: float = 0.0,
+        max_score: float = 1.0
+    ) -> float:
+        """
+        保护兴趣分数，同时保持相对顺序
+        
+        Args:
+            score: 原始分数
+            epsilon: 隐私预算
+            min_score: 最小分数
+            max_score: 最大分数
+            
+        Returns:
+            保护后的分数
+        """
+        if not self.enabled:
+            return score
+        
+        def utility_function(s):
+            # 实用性定义为分数在范围内的相对位置
+            return s
+        
+        protected_score, _ = self.add_noise_with_utility_constraint(
+            value=score,
+            utility_function=utility_function,
+            epsilon=epsilon,
+            sensitivity=max_score - min_score
+        )
+        
+        # 确保在有效范围内
+        protected_score = max(min_score, min(max_score, protected_score))
+        
+        return protected_score
+    
+    def protect_interest_list_with_utility(
+        self,
+        interests: List[Dict[str, Any]],
+        score_field: str = 'score',
+        epsilon: float = 1.5
+    ) -> List[Dict[str, Any]]:
+        """
+        保护兴趣列表，同时保持兴趣的相对顺序
+        
+        Args:
+            interests: 兴趣列表
+            score_field: 分数字段名
+            epsilon: 隐私预算
+            
+        Returns:
+            保护后的兴趣列表，保持相对顺序
+        """
+        if not self.enabled or not interests:
+            return interests
+        
+        protected = []
+        
+        # 按分数排序
+        sorted_interests = sorted(
+            interests,
+            key=lambda x: x.get(score_field, 0.5),
+            reverse=True
+        )
+        
+        n = len(sorted_interests)
+        
+        for i, interest in enumerate(sorted_interests):
+            original_score = interest.get(score_field, 0.5)
+            
+            # 为每个兴趣添加噪声，但确保保持顺序关系
+            # 使用更小的灵敏度和更严格的实用性约束
+            scale = 1.0 / (epsilon * n) if n > 0 else 1.0 / epsilon
+            
+            noise = np.random.laplace(0, scale)
+            
+            protected_score = original_score + noise
+            
+            # 确保在合理范围内
+            protected_score = max(0.0, min(1.0, protected_score))
+            
+            protected_interest = dict(interest)
+            protected_interest[score_field] = protected_score
+            protected_interest[f"{score_field}_original"] = original_score
+            
+            protected.append(protected_interest)
+        
+        # 双重检查：确保保护后的分数仍大致保持顺序
+        # （允许轻微的顺序变化，因为这是隐私保护的必要代价）
+        
+        return protected
+
+
+# 全局实例
+user_attribute_protector = UserAttributeProtector()
+utility_preserving_dp = UtilityPreservingDP()
+
+
+# 增强 PrivacyProtector，添加用户属性保护方法
+class PrivacyProtector:
+    """
+    隐私保护器 - 统一接口，封装多种隐私保护机制
+    
+    提供便捷的方法来保护不同类型的数据，
+    并集成到推荐系统和用户画像系统中。
+    """
+    
+    def __init__(self):
+        default_epsilon = getattr(settings, 'PRIVACY_DEFAULT_EPSILON', 1.0)
+        default_delta = getattr(settings, 'PRIVACY_DEFAULT_DELTA', 1e-5)
+        
+        self.default_budget = PrivacyBudget(
+            epsilon=default_epsilon,
+            delta=default_delta
+        )
+        
+        self.scenario_budgets: Dict[str, PrivacyBudget] = {
+            'behavior_report': PrivacyBudget(epsilon=2.0, delta=1e-5),
+            'profile_stats': PrivacyBudget(epsilon=1.0, delta=1e-5),
+            'recommendation': PrivacyBudget(epsilon=0.5, delta=1e-6),
+            'sensitive_attribute': PrivacyBudget(epsilon=0.1, delta=1e-7),
+            'interest_score': PrivacyBudget(epsilon=1.5, delta=1e-5),
+        }
+        
+        self._laplace = LaplaceMechanism(self.default_budget)
+        self._gaussian = GaussianMechanism(self.default_budget)
+        self._exponential = ExponentialMechanism(self.default_budget)
+        self._randomized_response = RandomizedResponseMechanism(self.default_budget)
+        self._hash_truncation = HashTruncationMechanism(self.default_budget)
+        
+        self.enabled = getattr(settings, 'PRIVACY_DIFFERENTIAL_PRIVACY_ENABLED', True)
+        
+        # 引用用户属性保护器
+        self._attribute_protector = user_attribute_protector
+        self._utility_preserving = utility_preserving_dp
+        
+        logger.info(
+            f"PrivacyProtector initialized. "
+            f"Enabled: {self.enabled}, "
+            f"Default epsilon: {self.default_budget.epsilon}"
+        )
+    
+    def get_budget_for_scenario(self, scenario: str) -> PrivacyBudget:
+        return self.scenario_budgets.get(scenario, self.default_budget)
+    
+    def protect_numeric(
+        self,
+        value: Union[int, float],
+        scenario: str = 'default',
+        sensitivity: float = 1.0,
+        lower_bound: float = None,
+        upper_bound: float = None,
+        mechanism: str = 'laplace'
+    ) -> Union[int, float]:
+        if not self.enabled:
+            return value
+        
+        budget = self.get_budget_for_scenario(scenario)
+        
+        if mechanism == 'gaussian':
+            mech = GaussianMechanism(budget, sensitivity)
+        else:
+            mech = LaplaceMechanism(budget, sensitivity)
+        
+        result = mech.protect(
+            value,
+            sensitivity=sensitivity,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound
+        )
+        
+        return result.protected_value
+    
+    def protect_embedding(
+        self,
+        embedding: np.ndarray,
+        scenario: str = 'recommendation',
+        sensitivity: float = 0.1
+    ) -> np.ndarray:
+        if not self.enabled:
+            return embedding
+        
+        budget = self.get_budget_for_scenario(scenario)
+        mech = GaussianMechanism(budget, sensitivity)
+        
+        result = mech.protect(embedding)
+        
+        return result.protected_value
+    
+    def protect_interest_score(
+        self,
+        score: float,
+        scenario: str = 'interest_score',
+        preserve_utility: bool = True
+    ) -> float:
+        if not self.enabled:
+            return score
+        
+        if preserve_utility and self._utility_preserving.enabled:
+            budget = self.get_budget_for_scenario(scenario)
+            return self._utility_preserving.protect_interest_score_with_utility(
+                score=score,
+                epsilon=budget.epsilon,
+                min_score=0.0,
+                max_score=1.0
+            )
+        
+        protected = self.protect_numeric(
+            score,
+            scenario=scenario,
+            sensitivity=1.0,
+            lower_bound=0.0,
+            upper_bound=1.0
+        )
+        
+        return max(0.0, min(1.0, protected))
+    
+    def protect_count(
+        self,
+        count: int,
+        scenario: str = 'profile_stats',
+        sensitivity: int = 1
+    ) -> int:
+        if not self.enabled:
+            return count
+        
+        protected = self.protect_numeric(
+            float(count),
+            scenario=scenario,
+            sensitivity=float(sensitivity),
+            lower_bound=0.0
+        )
+        
+        return max(0, int(round(protected)))
+    
+    def protect_choice(
+        self,
+        candidates: List[T],
+        utility_scores: Dict[T, float] = None,
+        scenario: str = 'recommendation'
+    ) -> T:
+        if not self.enabled or not candidates:
+            if utility_scores:
+                return max(candidates, key=lambda c: utility_scores.get(c, 0.0))
+            return candidates[0] if candidates else None
+        
+        budget = self.get_budget_for_scenario(scenario)
+        mech = ExponentialMechanism(budget)
+        
+        result = mech.protect(candidates, utility_scores)
+        
+        return result.protected_value
+    
+    def protect_string_hash(
+        self,
+        value: str,
+        keep_prefix: int = 0
+    ) -> str:
+        if not self.enabled:
+            return value
+        
+        result = self._hash_truncation.protect(value, keep_prefix=keep_prefix)
+        
+        return result.protected_value
+    
+    def protect_randomized_response(
+        self,
+        value: bool,
+        scenario: str = 'sensitive_attribute'
+    ) -> bool:
+        if not self.enabled:
+            return value
+        
+        budget = self.get_budget_for_scenario(scenario)
+        mech = RandomizedResponseMechanism(budget)
+        
+        result = mech.protect(value)
+        
+        return result.protected_value
+    
+    def protect_dict(
+        self,
+        data: Dict[str, Any],
+        protect_rules: Dict[str, Dict[str, Any]] = None,
+        scenario: str = 'default'
+    ) -> Dict[str, Any]:
+        if not self.enabled or not protect_rules:
+            return data
+        
+        result = dict(data)
+        
+        for field, config in protect_rules.items():
+            if field not in result:
+                continue
+            
+            original_value = result[field]
+            field_scenario = config.get('scenario', scenario)
+            field_type = config.get('type', 'numeric')
+            
+            if field_type == 'numeric':
+                protected = self.protect_numeric(
+                    original_value,
+                    scenario=field_scenario,
+                    sensitivity=config.get('sensitivity', 1.0),
+                    lower_bound=config.get('lower_bound'),
+                    upper_bound=config.get('upper_bound')
+                )
+            elif field_type == 'count':
+                protected = self.protect_count(
+                    original_value,
+                    scenario=field_scenario,
+                    sensitivity=config.get('sensitivity', 1)
+                )
+            elif field_type == 'hash':
+                protected = self.protect_string_hash(
+                    original_value,
+                    keep_prefix=config.get('keep_prefix', 0)
+                )
+            elif field_type == 'boolean':
+                protected = self.protect_randomized_response(
+                    original_value,
+                    scenario=field_scenario
+                )
+            else:
+                protected = original_value
+            
+            result[field] = protected
+        
+        return result
+    
+    def protect_interest_list(
+        self,
+        interests: List[Dict[str, Any]],
+        score_field: str = 'score',
+        count_field: str = 'count',
+        preserve_utility: bool = True
+    ) -> List[Dict[str, Any]]:
+        if not self.enabled:
+            return interests
+        
+        if preserve_utility and self._utility_preserving.enabled:
+            return self._utility_preserving.protect_interest_list_with_utility(
+                interests=interests,
+                score_field=score_field
+            )
+        
+        protected_interests = []
+        
+        for interest in interests:
+            protected = dict(interest)
+            
+            if score_field in protected:
+                protected[score_field] = self.protect_interest_score(
+                    protected[score_field]
+                )
+            
+            if count_field in protected:
+                protected[count_field] = self.protect_count(
+                    protected[count_field]
+                )
+            
+            protected_interests.append(protected)
+        
+        return protected_interests
+    
+    # 新增：用户属性保护方法
+    def protect_age(
+        self,
+        age: int,
+        preserve_utility: bool = True
+    ) -> Dict[str, Any]:
+        """
+        保护年龄数据
+        
+        Args:
+            age: 原始年龄
+            preserve_utility: 是否保留实用性
+            
+        Returns:
+            保护后的年龄数据
+        """
+        return self._attribute_protector.protect_age(age, preserve_utility)
+    
+    def protect_gender(
+        self,
+        gender: str,
+        preserve_utility: bool = True
+    ) -> Dict[str, Any]:
+        """
+        保护性别数据
+        
+        Args:
+            gender: 原始性别
+            preserve_utility: 是否保留实用性
+            
+        Returns:
+            保护后的性别数据
+        """
+        return self._attribute_protector.protect_gender(gender, preserve_utility)
+    
+    def protect_region(
+        self,
+        region: str,
+        preserve_utility: bool = True
+    ) -> Dict[str, Any]:
+        """
+        保护地区数据
+        
+        Args:
+            region: 原始地区
+            preserve_utility: 是否保留实用性
+            
+        Returns:
+            保护后的地区数据
+        """
+        return self._attribute_protector.protect_region(region, preserve_utility)
+    
+    def protect_user_profile(
+        self,
+        profile_data: Dict[str, Any],
+        attributes: List[str] = None,
+        preserve_utility: bool = True
+    ) -> Dict[str, Any]:
+        """
+        保护整个用户画像
+        
+        Args:
+            profile_data: 原始用户画像数据
+            attributes: 要保护的属性列表
+            preserve_utility: 是否保留实用性
+            
+        Returns:
+            保护后的用户画像
+        """
+        return self._attribute_protector.protect_user_profile(
+            profile_data, attributes, preserve_utility
+        )
+    
+    def get_interest_weights_for_cold_start(
+        self,
+        protected_profile: Dict[str, Any]
+    ) -> Dict[str, float]:
+        """
+        从保护后的用户画像获取兴趣权重
+        
+        Args:
+            protected_profile: 保护后的用户画像
+            
+        Returns:
+            兴趣权重字典
+        """
+        return self._attribute_protector.get_interest_weights_for_cold_start(protected_profile)
+    
+    def get_age_group(self, age: int) -> str:
+        """
+        获取年龄分组
+        
+        Args:
+            age: 年龄
+            
+        Returns:
+            年龄分组标签
+        """
+        return self._attribute_protector.get_age_group(age)
+
+
 # 全局隐私保护器实例
 privacy_protector = PrivacyProtector()

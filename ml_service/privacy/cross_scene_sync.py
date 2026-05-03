@@ -872,3 +872,609 @@ class CrossSceneSyncEngine:
 
 # 全局跨场景同步引擎实例
 cross_scene_sync_engine = CrossSceneSyncEngine()
+
+
+@dataclass
+class SyncMessage:
+    """
+    同步消息
+    用于实时同步通道传递偏好变化
+    """
+    
+    message_id: str
+    user_id: str
+    
+    source_scenario: ScenarioType
+    target_scenarios: List[ScenarioType]
+    
+    interest_change: Dict[str, Any]
+    change_type: str
+    
+    priority: int = 0
+    timestamp: datetime = field(default_factory=datetime.now)
+    
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    
+    def get_key(self) -> str:
+        """
+        获取消息唯一键
+        
+        Returns:
+            键字符串
+        """
+        return f"{self.user_id}:{self.source_scenario.value}:{self.timestamp.isoformat()}"
+
+
+@dataclass
+class IncrementalSyncState:
+    """
+    增量同步状态
+    跟踪用户在各场景的增量变化
+    """
+    
+    user_id: str
+    
+    last_full_sync_at: Optional[datetime] = None
+    
+    scenario_deltas: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    
+    pending_messages: List[SyncMessage] = field(default_factory=list)
+    
+    total_incremental_syncs: int = 0
+    last_incremental_sync_at: Optional[datetime] = None
+    
+    def record_delta(
+        self,
+        scenario: str,
+        category: str,
+        delta: float,
+        metadata: Dict[str, Any] = None
+    ) -> None:
+        """
+        记录增量变化
+        
+        Args:
+            scenario: 场景
+            category: 类别
+            delta: 变化量
+            metadata: 元数据
+        """
+        if scenario not in self.scenario_deltas:
+            self.scenario_deltas[scenario] = {}
+        
+        if category not in self.scenario_deltas[scenario]:
+            self.scenario_deltas[scenario][category] = {
+                "total_delta": 0.0,
+                "count": 0,
+                "last_delta_at": None,
+                "history": []
+            }
+        
+        delta_info = {
+            "delta": delta,
+            "timestamp": datetime.now().isoformat(),
+            "metadata": metadata or {}
+        }
+        
+        self.scenario_deltas[scenario][category]["total_delta"] += delta
+        self.scenario_deltas[scenario][category]["count"] += 1
+        self.scenario_deltas[scenario][category]["last_delta_at"] = datetime.now()
+        self.scenario_deltas[scenario][category]["history"].append(delta_info)
+        
+        if len(self.scenario_deltas[scenario][category]["history"]) > 50:
+            self.scenario_deltas[scenario][category]["history"] = (
+                self.scenario_deltas[scenario][category]["history"][-50:]
+            )
+    
+    def get_accumulated_deltas(
+        self,
+        scenario: str = None
+    ) -> Dict[str, Dict[str, float]]:
+        """
+        获取累积的增量变化
+        
+        Args:
+            scenario: 可选的场景过滤
+            
+        Returns:
+            累积变化字典
+        """
+        result = {}
+        
+        scenarios = [scenario] if scenario else self.scenario_deltas.keys()
+        
+        for sc in scenarios:
+            if sc not in self.scenario_deltas:
+                continue
+            
+            result[sc] = {}
+            for category, data in self.scenario_deltas[sc].items():
+                result[sc][category] = data["total_delta"]
+        
+        return result
+    
+    def clear_deltas(self, scenario: str = None) -> None:
+        """
+        清除增量变化
+        
+        Args:
+            scenario: 可选的场景过滤
+        """
+        if scenario:
+            if scenario in self.scenario_deltas:
+                del self.scenario_deltas[scenario]
+        else:
+            self.scenario_deltas.clear()
+
+
+class RealTimeSyncChannel:
+    """
+    实时同步通道
+    建立场景间兴趣数据的实时同步通道
+    
+    核心功能：
+    1. 消息队列管理 - 管理待同步的消息
+    2. 优先级处理 - 高优先级消息优先处理
+    3. 批量处理 - 支持消息批量处理
+    4. 失败重试 - 同步失败自动重试
+    5. 状态监控 - 监控同步通道状态
+    """
+    
+    def __init__(self):
+        self.message_queues: Dict[int, List[SyncMessage]] = {
+            0: [],  # 高优先级
+            1: [],  # 中优先级
+            2: []   # 低优先级
+        }
+        
+        self.processed_messages: Set[str] = set()
+        
+        self.failed_messages: List[Dict[str, Any]] = []
+        
+        self.sync_handlers: Dict[str, Callable] = {}
+        
+        self.max_queue_size: int = getattr(
+            settings, 'REAL_TIME_SYNC_MAX_QUEUE_SIZE', 1000
+        )
+        
+        self.max_retries: int = getattr(
+            settings, 'REAL_TIME_SYNC_MAX_RETRIES', 3
+        )
+        
+        self.batch_size: int = getattr(
+            settings, 'REAL_TIME_SYNC_BATCH_SIZE', 10
+        )
+        
+        self.sync_engine = cross_scene_sync_engine
+        
+        self.user_incremental_states: Dict[str, IncrementalSyncState] = {}
+        
+        logger.info(
+            f"RealTimeSyncChannel initialized. "
+            f"Max queue size: {self.max_queue_size}, "
+            f"Batch size: {self.batch_size}, "
+            f"Max retries: {self.max_retries}"
+        )
+    
+    def _get_or_create_incremental_state(
+        self,
+        user_id: str
+    ) -> IncrementalSyncState:
+        """
+        获取或创建用户增量状态
+        
+        Args:
+            user_id: 用户ID
+            
+        Returns:
+            IncrementalSyncState
+        """
+        if user_id not in self.user_incremental_states:
+            self.user_incremental_states[user_id] = IncrementalSyncState(
+                user_id=user_id
+            )
+        return self.user_incremental_states[user_id]
+    
+    def publish(
+        self,
+        user_id: str,
+        source_scenario: ScenarioType,
+        interest_change: Dict[str, Any],
+        change_type: str = "update",
+        target_scenarios: List[ScenarioType] = None,
+        priority: int = 1,
+        metadata: Dict[str, Any] = None
+    ) -> SyncMessage:
+        """
+        发布同步消息
+        
+        Args:
+            user_id: 用户ID
+            source_scenario: 源场景
+            interest_change: 兴趣变化数据
+            change_type: 变化类型（update, add, remove）
+            target_scenarios: 目标场景列表（None表示所有相关场景）
+            priority: 优先级（0=高, 1=中, 2=低）
+            metadata: 额外元数据
+            
+        Returns:
+            SyncMessage
+        """
+        if target_scenarios is None:
+            target_scenarios = [
+                t for t, _ in self.sync_engine.mapping_repo.get_target_scenarios(source_scenario)
+            ]
+        
+        if not target_scenarios:
+            logger.debug(
+                f"No target scenarios found for {source_scenario.value}, "
+                f"skipping sync for user {user_id}"
+            )
+        
+        message = SyncMessage(
+            message_id=f"sync_{datetime.now().strftime('%Y%m%d%H%M%S%f')}_{user_id[:8]}",
+            user_id=user_id,
+            source_scenario=source_scenario,
+            target_scenarios=target_scenarios,
+            interest_change=interest_change,
+            change_type=change_type,
+            priority=priority,
+            metadata=metadata or {}
+        )
+        
+        queue = self.message_queues.get(priority, self.message_queues[1])
+        
+        total_queued = sum(len(q) for q in self.message_queues.values())
+        if total_queued >= self.max_queue_size:
+            logger.warning(
+                f"Sync queue is full ({total_queued}/{self.max_queue_size}), "
+                f"dropping oldest low-priority messages"
+            )
+            self._trim_queues()
+        
+        queue.append(message)
+        
+        logger.debug(
+            f"Published sync message: {message.message_id} "
+            f"for user {user_id}, "
+            f"source: {source_scenario.value}, "
+            f"targets: {[t.value for t in target_scenarios]}"
+        )
+        
+        return message
+    
+    def _trim_queues(self) -> None:
+        """
+        裁剪队列，移除旧的低优先级消息
+        """
+        while sum(len(q) for q in self.message_queues.values()) > self.max_queue_size * 0.8:
+            if self.message_queues[2]:
+                self.message_queues[2].pop(0)
+            elif self.message_queues[1]:
+                self.message_queues[1].pop(0)
+            else:
+                break
+    
+    def process_next_batch(
+        self,
+        batch_size: int = None
+    ) -> List[Dict[str, Any]]:
+        """
+        处理下一批消息
+        
+        Args:
+            batch_size: 批量大小
+            
+        Returns:
+            处理结果列表
+        """
+        if batch_size is None:
+            batch_size = self.batch_size
+        
+        messages_to_process = []
+        
+        for priority in [0, 1, 2]:
+            queue = self.message_queues[priority]
+            while queue and len(messages_to_process) < batch_size:
+                message = queue.pop(0)
+                
+                if message.message_id in self.processed_messages:
+                    continue
+                
+                messages_to_process.append(message)
+        
+        if not messages_to_process:
+            return []
+        
+        results = []
+        
+        for message in messages_to_process:
+            result = self._process_single_message(message)
+            results.append(result)
+            
+            if result.get("success"):
+                self.processed_messages.add(message.message_id)
+                
+                if len(self.processed_messages) > 10000:
+                    self.processed_messages = set(list(self.processed_messages)[-5000:])
+            else:
+                self._handle_failed_message(message, result)
+        
+        return results
+    
+    def _process_single_message(
+        self,
+        message: SyncMessage
+    ) -> Dict[str, Any]:
+        """
+        处理单个同步消息
+        
+        Args:
+            message: 同步消息
+            
+        Returns:
+            处理结果
+        """
+        try:
+            interest_change = message.interest_change
+            category = interest_change.get("category", "general")
+            score_delta = interest_change.get("score_delta", 0.0)
+            
+            sync_events = []
+            
+            for target_scenario in message.target_scenarios:
+                source_interest = {
+                    "category": category,
+                    "sub_category": interest_change.get("sub_category", "general"),
+                    "score": interest_change.get("new_score", 0.5),
+                    "confidence": interest_change.get("confidence", 0.5),
+                    "tags": interest_change.get("tags", [])
+                }
+                
+                events = self.sync_engine.sync_preference(
+                    user_id=message.user_id,
+                    source_scenario=message.source_scenario,
+                    source_interest=source_interest,
+                    trigger_reason=f"realtime_sync:{message.change_type}"
+                )
+                
+                sync_events.extend(events)
+                
+                incremental_state = self._get_or_create_incremental_state(message.user_id)
+                incremental_state.record_delta(
+                    scenario=target_scenario.value,
+                    category=category,
+                    delta=score_delta * 0.3,
+                    metadata={
+                        "source_scenario": message.source_scenario.value,
+                        "message_id": message.message_id
+                    }
+                )
+                incremental_state.last_incremental_sync_at = datetime.now()
+                incremental_state.total_incremental_syncs += 1
+            
+            logger.debug(
+                f"Processed sync message {message.message_id}: "
+                f"{len(sync_events)} sync events generated"
+            )
+            
+            return {
+                "success": True,
+                "message_id": message.message_id,
+                "user_id": message.user_id,
+                "sync_events_count": len(sync_events),
+                "target_scenarios": [t.value for t in message.target_scenarios],
+                "processed_at": datetime.now().isoformat()
+            }
+            
+        except Exception as e:
+            logger.error(
+                f"Error processing sync message {message.message_id}: {str(e)}",
+                exc_info=True
+            )
+            return {
+                "success": False,
+                "message_id": message.message_id,
+                "user_id": message.user_id,
+                "error": str(e),
+                "failed_at": datetime.now().isoformat()
+            }
+    
+    def _handle_failed_message(
+        self,
+        message: SyncMessage,
+        result: Dict[str, Any]
+    ) -> None:
+        """
+        处理失败的消息
+        
+        Args:
+            message: 同步消息
+            result: 处理结果
+        """
+        failed_record = {
+            "message": message,
+            "error": result.get("error"),
+            "failed_at": datetime.now(),
+            "retry_count": 0
+        }
+        
+        self.failed_messages.append(failed_record)
+        
+        if len(self.failed_messages) > 500:
+            self.failed_messages = self.failed_messages[-250:]
+    
+    def retry_failed_messages(self) -> List[Dict[str, Any]]:
+        """
+        重试失败的消息
+        
+        Returns:
+            重试结果列表
+        """
+        if not self.failed_messages:
+            return []
+        
+        results = []
+        messages_to_retry = []
+        
+        for record in self.failed_messages[:]:
+            if record["retry_count"] >= self.max_retries:
+                continue
+            
+            record["retry_count"] += 1
+            messages_to_retry.append(record)
+        
+        for record in messages_to_retry:
+            message = record["message"]
+            result = self._process_single_message(message)
+            
+            if result.get("success"):
+                self.failed_messages.remove(record)
+            
+            results.append({
+                "message_id": message.message_id,
+                "retry_attempt": record["retry_count"],
+                "success": result.get("success"),
+                "error": result.get("error")
+            })
+        
+        logger.info(
+            f"Retried {len(messages_to_retry)} failed messages, "
+            f"{sum(1 for r in results if r.get('success'))} succeeded"
+        )
+        
+        return results
+    
+    def register_handler(
+        self,
+        scenario_type: str,
+        handler: Callable
+    ) -> None:
+        """
+        注册同步处理器
+        
+        Args:
+            scenario_type: 场景类型
+            handler: 处理器函数
+        """
+        self.sync_handlers[scenario_type] = handler
+        logger.info(f"Registered sync handler for scenario: {scenario_type}")
+    
+    def get_channel_status(self) -> Dict[str, Any]:
+        """
+        获取通道状态
+        
+        Returns:
+            状态字典
+        """
+        queue_sizes = {
+            "high_priority": len(self.message_queues[0]),
+            "medium_priority": len(self.message_queues[1]),
+            "low_priority": len(self.message_queues[2]),
+            "total": sum(len(q) for q in self.message_queues.values())
+        }
+        
+        return {
+            "queue_sizes": queue_sizes,
+            "processed_messages_count": len(self.processed_messages),
+            "failed_messages_count": len(self.failed_messages),
+            "registered_handlers": list(self.sync_handlers.keys()),
+            "config": {
+                "max_queue_size": self.max_queue_size,
+                "batch_size": self.batch_size,
+                "max_retries": self.max_retries
+            }
+        }
+    
+    def get_incremental_sync_summary(
+        self,
+        user_id: str
+    ) -> Dict[str, Any]:
+        """
+        获取用户增量同步摘要
+        
+        Args:
+            user_id: 用户ID
+            
+        Returns:
+            增量同步摘要
+        """
+        state = self._get_or_create_incremental_state(user_id)
+        
+        accumulated_deltas = state.get_accumulated_deltas()
+        
+        return {
+            "user_id": user_id,
+            "last_full_sync_at": (
+                state.last_full_sync_at.isoformat() 
+                if state.last_full_sync_at else None
+            ),
+            "last_incremental_sync_at": (
+                state.last_incremental_sync_at.isoformat()
+                if state.last_incremental_sync_at else None
+            ),
+            "total_incremental_syncs": state.total_incremental_syncs,
+            "pending_messages_count": len(state.pending_messages),
+            "accumulated_deltas": accumulated_deltas,
+            "scenarios_with_changes": list(accumulated_deltas.keys())
+        }
+    
+    def trigger_full_sync(
+        self,
+        user_id: str,
+        user_profile: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        触发全量同步
+        
+        Args:
+            user_id: 用户ID
+            user_profile: 用户画像
+            
+        Returns:
+            同步结果
+        """
+        state = self._get_or_create_incremental_state(user_id)
+        
+        interests = user_profile.get("interests", [])
+        
+        total_syncs = 0
+        
+        for interest in interests:
+            category = interest.get("category", "general")
+            
+            for scenario in ScenarioType:
+                source_interest = {
+                    "category": category,
+                    "sub_category": interest.get("sub_category", "general"),
+                    "score": interest.get("score", 0.5),
+                    "confidence": interest.get("confidence", 0.5)
+                }
+                
+                events = self.sync_engine.sync_preference(
+                    user_id=user_id,
+                    source_scenario=scenario,
+                    source_interest=source_interest,
+                    trigger_reason="full_sync"
+                )
+                
+                total_syncs += len(events)
+        
+        state.last_full_sync_at = datetime.now()
+        state.clear_deltas()
+        
+        logger.info(
+            f"Full sync triggered for user {user_id}: "
+            f"{total_syncs} sync events generated"
+        )
+        
+        return {
+            "success": True,
+            "user_id": user_id,
+            "full_sync_at": datetime.now().isoformat(),
+            "interests_processed": len(interests),
+            "sync_events_generated": total_syncs
+        }
+
+
+real_time_sync_channel = RealTimeSyncChannel()

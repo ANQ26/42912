@@ -1058,3 +1058,946 @@ class ColdStartGenerator:
 
 # 全局冷启动生成器实例
 cold_start_generator = ColdStartGenerator()
+
+
+@dataclass
+class MultiFeatureCrossTemplate:
+    """
+    多特征交叉模板
+    结合年龄、性别、地区等多维度特征生成更精准的兴趣画像
+    
+    特征组合类型：
+    - 年龄 + 性别
+    - 年龄 + 地区
+    - 性别 + 地区
+    - 年龄 + 性别 + 地区（三特征交叉）
+    """
+    
+    age_group: Optional[str] = None
+    gender: Optional[str] = None
+    region_type: Optional[str] = None
+    
+    template_id: str = ""
+    description: str = ""
+    
+    interest_weights: Dict[str, float] = field(default_factory=dict)
+    confidence: float = 0.5
+    
+    core_categories: List[str] = field(default_factory=list)
+    secondary_categories: List[str] = field(default_factory=list)
+    
+    tags: List[str] = field(default_factory=list)
+    
+    def get_combined_key(self) -> str:
+        """
+        获取特征组合的唯一键
+        
+        Returns:
+            组合键字符串
+        """
+        parts = []
+        if self.age_group:
+            parts.append(f"age:{self.age_group}")
+        if self.gender:
+            parts.append(f"gender:{self.gender}")
+        if self.region_type:
+            parts.append(f"region:{self.region_type}")
+        return "|".join(parts) if parts else "default"
+    
+    def generate_interest_list(self) -> List[Dict[str, Any]]:
+        """
+        生成兴趣列表
+        
+        Returns:
+            兴趣列表
+        """
+        interests = []
+        now = datetime.now().isoformat()
+        
+        for category, weight in self.interest_weights.items():
+            is_core = category in self.core_categories
+            
+            interest = {
+                "category": category,
+                "sub_category": "general",
+                "score": weight,
+                "confidence": self.confidence,
+                "is_core": is_core,
+                "is_multi_feature": True,
+                "template_id": self.template_id,
+                "first_seen_at": now,
+                "last_updated_at": now,
+                "click_count": 0,
+                "view_count": 0,
+            }
+            interests.append(interest)
+        
+        interests.sort(key=lambda x: x["score"], reverse=True)
+        return interests
+
+
+class MultiFeatureCrossTemplateRepository:
+    """
+    多特征交叉模板仓库
+    预定义各种特征组合的兴趣模板
+    
+    特征组合策略：
+    1. 年龄分组：child, teenager, young_adult, adult, middle_aged, mature, senior, elderly
+    2. 性别：male, female, other
+    3. 地区类型：first_tier_city, second_tier_city, third_tier_city, rural
+    """
+    
+    def __init__(self):
+        self.templates: Dict[str, MultiFeatureCrossTemplate] = {}
+        self._initialize_default_templates()
+        
+        logger.info(f"Initialized {len(self.templates)} multi-feature cross templates")
+    
+    def _initialize_default_templates(self) -> None:
+        """
+        初始化默认多特征交叉模板
+        """
+        
+        templates_to_add = []
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="young_adult",
+            gender="male",
+            region_type="first_tier_city",
+            template_id="young_male_first_tier",
+            description="一线城市年轻男性（18-24岁）",
+            interest_weights={
+                "tech": 0.9, "game": 0.85, "finance": 0.75,
+                "career": 0.8, "education": 0.7, "travel": 0.65,
+                "sport": 0.7, "fashion": 0.5, "music": 0.6
+            },
+            confidence=0.75,
+            core_categories=["tech", "game", "finance", "career"],
+            secondary_categories=["education", "travel", "sport"],
+            tags=["young", "male", "first_tier", "tech_savvy"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="young_adult",
+            gender="female",
+            region_type="first_tier_city",
+            template_id="young_female_first_tier",
+            description="一线城市年轻女性（18-24岁）",
+            interest_weights={
+                "fashion": 0.9, "beauty": 0.85, "social": 0.8,
+                "education": 0.75, "career": 0.7, "travel": 0.75,
+                "food": 0.7, "lifestyle": 0.8, "entertainment": 0.75
+            },
+            confidence=0.75,
+            core_categories=["fashion", "beauty", "social", "lifestyle"],
+            secondary_categories=["education", "travel", "entertainment"],
+            tags=["young", "female", "first_tier", "fashion_conscious"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="adult",
+            gender="male",
+            region_type="first_tier_city",
+            template_id="adult_male_first_tier",
+            description="一线城市成年男性（25-34岁）",
+            interest_weights={
+                "finance": 0.9, "career": 0.85, "tech": 0.8,
+                "health": 0.7, "family": 0.75, "travel": 0.7,
+                "sport": 0.65, "education": 0.6, "auto": 0.6
+            },
+            confidence=0.8,
+            core_categories=["finance", "career", "tech", "family"],
+            secondary_categories=["health", "travel", "education"],
+            tags=["adult", "male", "first_tier", "career_focused"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="adult",
+            gender="female",
+            region_type="first_tier_city",
+            template_id="adult_female_first_tier",
+            description="一线城市成年女性（25-34岁）",
+            interest_weights={
+                "parenting": 0.85, "family": 0.8, "health": 0.75,
+                "fashion": 0.7, "beauty": 0.65, "education": 0.7,
+                "food": 0.7, "travel": 0.65, "lifestyle": 0.75
+            },
+            confidence=0.8,
+            core_categories=["parenting", "family", "health", "lifestyle"],
+            secondary_categories=["fashion", "education", "food"],
+            tags=["adult", "female", "first_tier", "family_focused"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="young_adult",
+            gender="male",
+            region_type="second_tier_city",
+            template_id="young_male_second_tier",
+            description="二线城市年轻男性（18-24岁）",
+            interest_weights={
+                "game": 0.85, "tech": 0.75, "education": 0.7,
+                "social": 0.7, "sport": 0.65, "travel": 0.55,
+                "finance": 0.5, "music": 0.6, "movie": 0.65
+            },
+            confidence=0.7,
+            core_categories=["game", "tech", "education", "social"],
+            secondary_categories=["sport", "music", "movie"],
+            tags=["young", "male", "second_tier", "gaming_focused"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="adult",
+            gender="male",
+            region_type="third_tier_city",
+            template_id="adult_male_third_tier",
+            description="三线城市成年男性（25-34岁）",
+            interest_weights={
+                "family": 0.85, "local_service": 0.8, "health": 0.75,
+                "education": 0.7, "lifestyle": 0.7, "sport": 0.6,
+                "ecommerce": 0.65, "news": 0.6, "game": 0.55
+            },
+            confidence=0.7,
+            core_categories=["family", "local_service", "health", "lifestyle"],
+            secondary_categories=["education", "ecommerce", "sport"],
+            tags=["adult", "male", "third_tier", "family_local"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="middle_aged",
+            gender="male",
+            region_type="first_tier_city",
+            template_id="middle_aged_male_first_tier",
+            description="一线城市中年男性（35-44岁）",
+            interest_weights={
+                "finance": 0.9, "investment": 0.85, "health": 0.8,
+                "family": 0.8, "career": 0.75, "travel": 0.7,
+                "education": 0.65, "news": 0.7, "sport": 0.6
+            },
+            confidence=0.85,
+            core_categories=["finance", "investment", "health", "family"],
+            secondary_categories=["career", "travel", "news"],
+            tags=["middle_aged", "male", "first_tier", "investment_focused"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="middle_aged",
+            gender="female",
+            region_type="first_tier_city",
+            template_id="middle_aged_female_first_tier",
+            description="一线城市中年女性（35-44岁）",
+            interest_weights={
+                "parenting": 0.9, "education": 0.85, "health": 0.8,
+                "family": 0.85, "lifestyle": 0.75, "travel": 0.7,
+                "fashion": 0.65, "food": 0.7, "beauty": 0.6
+            },
+            confidence=0.85,
+            core_categories=["parenting", "education", "health", "family"],
+            secondary_categories=["lifestyle", "travel", "food"],
+            tags=["middle_aged", "female", "first_tier", "parenting_focused"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="senior",
+            gender="male",
+            region_type="first_tier_city",
+            template_id="senior_male_first_tier",
+            description="一线城市老年男性（55-64岁）",
+            interest_weights={
+                "health": 0.9, "finance": 0.75, "news": 0.8,
+                "travel": 0.7, "leisure": 0.8, "family": 0.75,
+                "community": 0.65, "wellness": 0.85, "investment": 0.7
+            },
+            confidence=0.8,
+            core_categories=["health", "news", "leisure", "wellness"],
+            secondary_categories=["finance", "travel", "family"],
+            tags=["senior", "male", "first_tier", "health_leisure"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="senior",
+            gender="female",
+            region_type="first_tier_city",
+            template_id="senior_female_first_tier",
+            description="一线城市老年女性（55-64岁）",
+            interest_weights={
+                "health": 0.9, "wellness": 0.9, "family": 0.85,
+                "leisure": 0.8, "travel": 0.75, "community": 0.7,
+                "lifestyle": 0.75, "food": 0.7, "news": 0.65
+            },
+            confidence=0.8,
+            core_categories=["health", "wellness", "family", "leisure"],
+            secondary_categories=["travel", "community", "lifestyle"],
+            tags=["senior", "female", "first_tier", "health_family"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="young_adult",
+            gender="male",
+            region_type="rural",
+            template_id="young_male_rural",
+            description="农村年轻男性（18-24岁）",
+            interest_weights={
+                "game": 0.8, "ecommerce": 0.75, "local_service": 0.7,
+                "education": 0.65, "agriculture": 0.6, "tech": 0.55,
+                "sport": 0.6, "music": 0.55, "movie": 0.6
+            },
+            confidence=0.65,
+            core_categories=["game", "ecommerce", "local_service", "education"],
+            secondary_categories=["agriculture", "sport", "movie"],
+            tags=["young", "male", "rural", "gaming_ecommerce"]
+        ))
+        
+        templates_to_add.append(MultiFeatureCrossTemplate(
+            age_group="adult",
+            gender="female",
+            region_type="rural",
+            template_id="adult_female_rural",
+            description="农村成年女性（25-34岁）",
+            interest_weights={
+                "family": 0.9, "local_service": 0.85, "parenting": 0.8,
+                "health": 0.75, "ecommerce": 0.7, "lifestyle": 0.7,
+                "education": 0.65, "food": 0.65, "agriculture": 0.6
+            },
+            confidence=0.7,
+            core_categories=["family", "local_service", "parenting", "health"],
+            secondary_categories=["ecommerce", "education", "food"],
+            tags=["adult", "female", "rural", "family_local"]
+        ))
+        
+        for template in templates_to_add:
+            self.templates[template.get_combined_key()] = template
+    
+    def find_best_template(
+        self,
+        age_group: Optional[str] = None,
+        gender: Optional[str] = None,
+        region_type: Optional[str] = None
+    ) -> Tuple[Optional[MultiFeatureCrossTemplate], float]:
+        """
+        查找最佳匹配的多特征交叉模板
+        
+        Args:
+            age_group: 年龄分组
+            gender: 性别
+            region_type: 地区类型
+            
+        Returns:
+            (最佳模板, 匹配置信度)
+        """
+        if not age_group and not gender and not region_type:
+            return None, 0.0
+        
+        best_score = -1.0
+        best_template = None
+        
+        for key, template in self.templates.items():
+            score = 0.0
+            match_count = 0
+            total_count = 0
+            
+            if age_group:
+                total_count += 1
+                if template.age_group == age_group:
+                    score += 0.4
+                    match_count += 1
+                elif template.age_group:
+                    score -= 0.1
+            
+            if gender:
+                total_count += 1
+                if template.gender == gender:
+                    score += 0.3
+                    match_count += 1
+                elif template.gender:
+                    score -= 0.05
+            
+            if region_type:
+                total_count += 1
+                if template.region_type == region_type:
+                    score += 0.3
+                    match_count += 1
+                elif template.region_type:
+                    score -= 0.05
+            
+            if match_count == total_count and match_count > 0:
+                score += 0.2
+            
+            if score > best_score:
+                best_score = score
+                best_template = template
+        
+        if best_template:
+            confidence = max(0.3, min(0.9, best_score))
+            return best_template, confidence
+        
+        return None, 0.0
+    
+    def get_all_templates(self) -> List[MultiFeatureCrossTemplate]:
+        """
+        获取所有模板
+        
+        Returns:
+            模板列表
+        """
+        return list(self.templates.values())
+
+
+@dataclass
+class ColdStartIterationState:
+    """
+    冷启动迭代状态
+    跟踪用户从冷启动到稳定期的状态变化
+    """
+    
+    user_id: str
+    
+    is_in_cold_start: bool = True
+    cold_start_phase: str = "initial"
+    
+    initial_profile_generated_at: Optional[datetime] = None
+    last_iteration_at: Optional[datetime] = None
+    
+    total_interactions: int = 0
+    positive_interactions: int = 0
+    negative_interactions: int = 0
+    
+    initial_interests: List[Dict[str, Any]] = field(default_factory=list)
+    current_interests: List[Dict[str, Any]] = field(default_factory=list)
+    
+    exploration_rate: float = 0.3
+    learning_rate: float = 0.1
+    
+    iteration_count: int = 0
+    
+    behavior_history: List[Dict[str, Any]] = field(default_factory=list)
+    
+    confidence_evolution: List[float] = field(default_factory=list)
+
+
+@dataclass
+class InteractionEvent:
+    """
+    交互事件
+    记录用户的行为事件用于冷启动迭代
+    """
+    
+    user_id: str
+    event_type: str
+    category: str
+    sub_category: str
+    item_id: str
+    
+    is_positive: bool
+    engagement_score: float
+    
+    scenario: str = "default"
+    timestamp: datetime = field(default_factory=datetime.now)
+    
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+class ColdStartIterationManager:
+    """
+    冷启动后迭代管理器
+    根据用户初期行为快速修正兴趣画像
+    
+    核心功能：
+    1. 跟踪用户从冷启动到稳定期的行为
+    2. 根据正/负反馈快速调整兴趣权重
+    3. 动态调整探索率（初期高探索，后期降低）
+    4. 学习率随时间衰减（初期学习快，后期稳定）
+    5. 多场景行为融合
+    """
+    
+    def __init__(self):
+        self.user_states: Dict[str, ColdStartIterationState] = {}
+        
+        self.max_behavior_history: int = getattr(
+            settings, 'COLD_START_MAX_HISTORY', 50
+        )
+        
+        self.cold_start_threshold_interactions: int = getattr(
+            settings, 'COLD_START_THRESHOLD_INTERACTIONS', 20
+        )
+        
+        self.cold_start_threshold_days: int = getattr(
+            settings, 'COLD_START_THRESHOLD_DAYS', 7
+        )
+        
+        self.initial_learning_rate: float = getattr(
+            settings, 'COLD_START_INITIAL_LEARNING_RATE', 0.15
+        )
+        self.min_learning_rate: float = getattr(
+            settings, 'COLD_START_MIN_LEARNING_RATE', 0.02
+        )
+        
+        self.initial_exploration_rate: float = getattr(
+            settings, 'COLD_START_EXPLORATION_RATIO', 0.3
+        )
+        self.min_exploration_rate: float = getattr(
+            settings, 'COLD_START_MIN_EXPLORATION_RATIO', 0.1
+        )
+        
+        self.positive_boost_factor: float = getattr(
+            settings, 'COLD_START_POSITIVE_BOOST', 1.5
+        )
+        self.negative_penalty_factor: float = getattr(
+            settings, 'COLD_START_NEGATIVE_PENALTY', 0.7
+        )
+        
+        logger.info(
+            f"ColdStartIterationManager initialized. "
+            f"Threshold: {self.cold_start_threshold_interactions} interactions "
+            f"or {self.cold_start_threshold_days} days"
+        )
+    
+    def _get_or_create_state(self, user_id: str) -> ColdStartIterationState:
+        """
+        获取或创建用户迭代状态
+        
+        Args:
+            user_id: 用户ID
+            
+        Returns:
+            ColdStartIterationState
+        """
+        if user_id not in self.user_states:
+            self.user_states[user_id] = ColdStartIterationState(
+                user_id=user_id,
+                initial_profile_generated_at=datetime.now(),
+                exploration_rate=self.initial_exploration_rate,
+                learning_rate=self.initial_learning_rate
+            )
+        
+        return self.user_states[user_id]
+    
+    def initialize_cold_start(
+        self,
+        user_id: str,
+        initial_interests: List[Dict[str, Any]]
+    ) -> ColdStartIterationState:
+        """
+        初始化冷启动状态
+        
+        Args:
+            user_id: 用户ID
+            initial_interests: 初始兴趣列表（来自冷启动生成）
+            
+        Returns:
+            ColdStartIterationState
+        """
+        state = self._get_or_create_state(user_id)
+        
+        state.is_in_cold_start = True
+        state.cold_start_phase = "initial"
+        state.initial_profile_generated_at = datetime.now()
+        state.initial_interests = list(initial_interests)
+        state.current_interests = list(initial_interests)
+        state.total_interactions = 0
+        state.positive_interactions = 0
+        state.negative_interactions = 0
+        state.exploration_rate = self.initial_exploration_rate
+        state.learning_rate = self.initial_learning_rate
+        state.iteration_count = 0
+        state.behavior_history = []
+        state.confidence_evolution = [self._calculate_profile_confidence(initial_interests)]
+        
+        logger.info(
+            f"Initialized cold start for user {user_id}. "
+            f"Initial interests: {len(initial_interests)} categories"
+        )
+        
+        return state
+    
+    def record_interaction(
+        self,
+        user_id: str,
+        event_type: str,
+        category: str,
+        sub_category: str = "general",
+        item_id: str = "",
+        is_positive: bool = True,
+        engagement_score: float = 1.0,
+        scenario: str = "default",
+        metadata: Dict[str, Any] = None
+    ) -> Dict[str, Any]:
+        """
+        记录用户交互事件
+        
+        Args:
+            user_id: 用户ID
+            event_type: 事件类型（click, view, purchase, like, share, skip, dislike等）
+            category: 内容类别
+            sub_category: 子类别
+            item_id: 项目ID
+            is_positive: 是否为正反馈
+            engagement_score: 参与度分数（0-1）
+            scenario: 场景
+            metadata: 额外元数据
+            
+        Returns:
+            更新状态的摘要
+        """
+        state = self._get_or_create_state(user_id)
+        
+        event = InteractionEvent(
+            user_id=user_id,
+            event_type=event_type,
+            category=category,
+            sub_category=sub_category,
+            item_id=item_id,
+            is_positive=is_positive,
+            engagement_score=engagement_score,
+            scenario=scenario,
+            metadata=metadata or {}
+        )
+        
+        state.total_interactions += 1
+        if is_positive:
+            state.positive_interactions += 1
+        else:
+            state.negative_interactions += 1
+        
+        history_item = {
+            "event_type": event_type,
+            "category": category,
+            "sub_category": sub_category,
+            "is_positive": is_positive,
+            "engagement_score": engagement_score,
+            "scenario": scenario,
+            "timestamp": event.timestamp.isoformat()
+        }
+        state.behavior_history.append(history_item)
+        
+        if len(state.behavior_history) > self.max_behavior_history:
+            state.behavior_history = state.behavior_history[-self.max_behavior_history:]
+        
+        update_result = self._update_interests_based_on_behavior(state, event)
+        
+        state.iteration_count += 1
+        state.last_iteration_at = datetime.now()
+        
+        self._check_cold_start_exit(state)
+        
+        state.confidence_evolution.append(
+            self._calculate_profile_confidence(state.current_interests)
+        )
+        
+        logger.debug(
+            f"Recorded interaction for user {user_id}: "
+            f"{event_type} on {category}, "
+            f"positive={is_positive}, "
+            f"total_interactions={state.total_interactions}"
+        )
+        
+        return {
+            "user_id": user_id,
+            "is_in_cold_start": state.is_in_cold_start,
+            "cold_start_phase": state.cold_start_phase,
+            "total_interactions": state.total_interactions,
+            "exploration_rate": state.exploration_rate,
+            "learning_rate": state.learning_rate,
+            "interests_updated": update_result.get("interests_modified", 0),
+            "new_interests_added": update_result.get("new_interests", 0)
+        }
+    
+    def _update_interests_based_on_behavior(
+        self,
+        state: ColdStartIterationState,
+        event: InteractionEvent
+    ) -> Dict[str, Any]:
+        """
+        基于行为更新兴趣
+        
+        Args:
+            state: 用户状态
+            event: 交互事件
+            
+        Returns:
+            更新结果统计
+        """
+        interests_modified = 0
+        new_interests_added = 0
+        
+        category = event.category
+        sub_category = event.sub_category
+        
+        interest_found = False
+        
+        for interest in state.current_interests:
+            if (interest.get("category") == category and
+                interest.get("sub_category") == sub_category):
+                interest_found = True
+                
+                current_score = interest.get("score", 0.5)
+                confidence = interest.get("confidence", 0.5)
+                
+                if event.is_positive:
+                    boost = state.learning_rate * event.engagement_score * self.positive_boost_factor
+                    new_score = min(1.0, current_score + boost)
+                    
+                    new_confidence = min(1.0, confidence + state.learning_rate * 0.5)
+                    
+                    interest["score"] = new_score
+                    interest["confidence"] = new_confidence
+                    interest["click_count"] = interest.get("click_count", 0) + 1
+                    interest["last_updated_at"] = datetime.now().isoformat()
+                    
+                else:
+                    penalty = state.learning_rate * event.engagement_score * self.negative_penalty_factor
+                    new_score = max(0.0, current_score - penalty)
+                    
+                    new_confidence = min(1.0, confidence + state.learning_rate * 0.3)
+                    
+                    interest["score"] = new_score
+                    interest["confidence"] = new_confidence
+                    interest["last_updated_at"] = datetime.now().isoformat()
+                
+                interests_modified += 1
+                break
+        
+        if not interest_found and event.is_positive:
+            new_interest = {
+                "category": category,
+                "sub_category": sub_category,
+                "score": 0.3 + (state.learning_rate * event.engagement_score),
+                "confidence": 0.3,
+                "is_core": False,
+                "is_from_behavior": True,
+                "first_seen_at": datetime.now().isoformat(),
+                "last_updated_at": datetime.now().isoformat(),
+                "click_count": 1,
+                "view_count": 0
+            }
+            state.current_interests.append(new_interest)
+            new_interests_added += 1
+        
+        state.current_interests.sort(key=lambda x: x.get("score", 0), reverse=True)
+        
+        self._adjust_learning_and_exploration_rates(state)
+        
+        return {
+            "interests_modified": interests_modified,
+            "new_interests": new_interests_added
+        }
+    
+    def _adjust_learning_and_exploration_rates(self, state: ColdStartIterationState) -> None:
+        """
+        动态调整学习率和探索率
+        
+        Args:
+            state: 用户状态
+        """
+        interaction_ratio = min(1.0, state.total_interactions / self.cold_start_threshold_interactions)
+        
+        decay_factor = 1.0 - (interaction_ratio * 0.8)
+        
+        state.learning_rate = max(
+            self.min_learning_rate,
+            self.initial_learning_rate * decay_factor
+        )
+        
+        state.exploration_rate = max(
+            self.min_exploration_rate,
+            self.initial_exploration_rate * decay_factor
+        )
+        
+        if state.total_interactions < 5:
+            state.cold_start_phase = "initial"
+        elif state.total_interactions < 15:
+            state.cold_start_phase = "learning"
+        elif state.is_in_cold_start:
+            state.cold_start_phase = "stabilizing"
+        else:
+            state.cold_start_phase = "stable"
+    
+    def _check_cold_start_exit(self, state: ColdStartIterationState) -> None:
+        """
+        检查是否应该退出冷启动状态
+        
+        Args:
+            state: 用户状态
+        """
+        if not state.is_in_cold_start:
+            return
+        
+        should_exit = False
+        exit_reason = ""
+        
+        if state.total_interactions >= self.cold_start_threshold_interactions:
+            should_exit = True
+            exit_reason = f"Reached {state.total_interactions} interactions"
+        
+        if state.initial_profile_generated_at:
+            days_since_start = (
+                datetime.now() - state.initial_profile_generated_at
+            ).total_seconds() / (24 * 3600)
+            
+            if days_since_start >= self.cold_start_threshold_days:
+                should_exit = True
+                exit_reason = f"Reached {days_since_start:.1f} days since start"
+        
+        if should_exit:
+            state.is_in_cold_start = False
+            state.cold_start_phase = "stable"
+            
+            logger.info(
+                f"User {state.user_id} exited cold start: {exit_reason}. "
+                f"Total interactions: {state.total_interactions}"
+            )
+    
+    def _calculate_profile_confidence(self, interests: List[Dict[str, Any]]) -> float:
+        """
+        计算画像置信度
+        
+        Args:
+            interests: 兴趣列表
+            
+        Returns:
+            置信度分数（0-1）
+        """
+        if not interests:
+            return 0.0
+        
+        total_confidence = sum(i.get("confidence", 0.5) for i in interests)
+        avg_confidence = total_confidence / len(interests)
+        
+        interaction_factor = min(1.0, len([i for i in interests if i.get("click_count", 0) > 0]) / max(1, len(interests)))
+        
+        return min(1.0, avg_confidence * 0.7 + interaction_factor * 0.3)
+    
+    def get_current_profile(self, user_id: str) -> Dict[str, Any]:
+        """
+        获取当前用户画像
+        
+        Args:
+            user_id: 用户ID
+            
+        Returns:
+            用户画像数据
+        """
+        state = self._get_or_create_state(user_id)
+        
+        current_confidence = self._calculate_profile_confidence(state.current_interests)
+        
+        return {
+            "user_id": state.user_id,
+            "is_in_cold_start": state.is_in_cold_start,
+            "cold_start_phase": state.cold_start_phase,
+            "total_interactions": state.total_interactions,
+            "positive_interactions": state.positive_interactions,
+            "negative_interactions": state.negative_interactions,
+            "exploration_rate": state.exploration_rate,
+            "learning_rate": state.learning_rate,
+            "iteration_count": state.iteration_count,
+            "current_confidence": current_confidence,
+            "confidence_evolution": state.confidence_evolution[-10:] if state.confidence_evolution else [],
+            "interests": state.current_interests,
+            "initial_interests": state.initial_interests,
+            "recent_behavior": state.behavior_history[-10:] if state.behavior_history else []
+        }
+    
+    def get_exploration_suggestions(
+        self,
+        user_id: str,
+        num_suggestions: int = 5
+    ) -> List[Dict[str, Any]]:
+        """
+        获取探索建议
+        
+        Args:
+            user_id: 用户ID
+            num_suggestions: 建议数量
+            
+        Returns:
+            探索建议列表
+        """
+        state = self._get_or_create_state(user_id)
+        
+        existing_categories = set()
+        for interest in state.current_interests:
+            existing_categories.add(interest.get("category"))
+            existing_categories.add(interest.get("sub_category"))
+        
+        all_categories = [
+            "tech", "finance", "health", "education", "entertainment",
+            "lifestyle", "travel", "food", "sport", "fashion",
+            "game", "music", "movie", "book", "service"
+        ]
+        
+        exploration_candidates = [c for c in all_categories if c not in existing_categories]
+        
+        suggestions = []
+        for category in exploration_candidates[:num_suggestions]:
+            suggestions.append({
+                "category": category,
+                "sub_category": "general",
+                "exploration_priority": "medium" if state.exploration_rate > 0.2 else "low",
+                "reason": "Exploration suggestion based on cold start phase",
+                "exploration_rate": state.exploration_rate
+            })
+        
+        return suggestions
+    
+    def get_iteration_summary(self, user_id: str) -> Dict[str, Any]:
+        """
+        获取迭代摘要
+        
+        Args:
+            user_id: 用户ID
+            
+        Returns:
+            迭代摘要
+        """
+        state = self._get_or_create_state(user_id)
+        
+        positive_ratio = (
+            state.positive_interactions / max(1, state.total_interactions)
+            if state.total_interactions > 0 else 0.5
+        )
+        
+        current_confidence = self._calculate_profile_confidence(state.current_interests)
+        
+        return {
+            "user_id": state.user_id,
+            "status": {
+                "is_in_cold_start": state.is_in_cold_start,
+                "cold_start_phase": state.cold_start_phase,
+                "iteration_count": state.iteration_count
+            },
+            "interactions": {
+                "total": state.total_interactions,
+                "positive": state.positive_interactions,
+                "negative": state.negative_interactions,
+                "positive_ratio": positive_ratio
+            },
+            "rates": {
+                "exploration_rate": state.exploration_rate,
+                "learning_rate": state.learning_rate
+            },
+            "confidence": {
+                "current": current_confidence,
+                "evolution": state.confidence_evolution[-5:] if state.confidence_evolution else []
+            },
+            "interests": {
+                "initial_count": len(state.initial_interests),
+                "current_count": len(state.current_interests),
+                "top_interests": [
+                    {
+                        "category": i.get("category"),
+                        "score": i.get("score"),
+                        "confidence": i.get("confidence"),
+                        "click_count": i.get("click_count", 0)
+                    }
+                    for i in state.current_interests[:5]
+                ]
+            },
+            "timestamps": {
+                "initial_profile_at": state.initial_profile_generated_at.isoformat() if state.initial_profile_generated_at else None,
+                "last_iteration_at": state.last_iteration_at.isoformat() if state.last_iteration_at else None
+            }
+        }
+
+
+multi_feature_template_repo = MultiFeatureCrossTemplateRepository()
+cold_start_iteration_manager = ColdStartIterationManager()
