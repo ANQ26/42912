@@ -236,6 +236,32 @@ class Settings(BaseSettings):
         "password", "secret", "token", "api_key", "private_key"
     ]
     
+    PRIVACY_DIFFERENTIAL_PRIVACY_ENABLED: bool = True
+    PRIVACY_DEFAULT_EPSILON: float = 1.0
+    PRIVACY_DEFAULT_DELTA: float = 1e-5
+    
+    COLD_START_EXPLORATION_RATIO: float = 0.3
+    
+    CROSS_SCENE_SYNC_STRATEGY: str = "real_time"
+    CROSS_SCENE_MIN_TRANSFER_THRESHOLD: float = 0.1
+    CROSS_SCENE_MAX_TRANSFER_STRENGTH: float = 0.5
+    CROSS_SCENE_USE_KNOWLEDGE_GRAPH: bool = False
+    CROSS_SCENE_MAX_HISTORY_EVENTS: int = 100
+    
+    CACHE_PREFETCH_ENABLED: bool = True
+    CACHE_PREFETCH_THRESHOLD: float = 0.7
+    CACHE_INCREMENTAL_UPDATE_ENABLED: bool = True
+    
+    INTEREST_DECAY_STRATEGY: str = "hybrid"
+    INTEREST_DECAY_BASE_RATE: float = 0.05
+    INTEREST_DECAY_MIN_RATE: float = 0.005
+    INTEREST_DECAY_MAX_RATE: float = 0.3
+    INTEREST_DECAY_ACTIVITY_WEIGHT: float = 0.3
+    INTEREST_DECAY_STRENGTH_WEIGHT: float = 0.3
+    INTEREST_DECAY_FEEDBACK_WEIGHT: float = 0.4
+    INTEREST_DECAY_PERIODIC_AMPLITUDE: float = 0.2
+    INTEREST_DECAY_PERIODIC_PERIOD_DAYS: float = 7.0
+    
     class Config:
         env_file = ".env"
         case_sensitive = True
